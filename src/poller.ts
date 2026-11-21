@@ -4,6 +4,7 @@ import { enqueueNotification } from './queue';
 import { logActivity } from './helpers';
 import { safeParse } from './notifications-db';
 import { checkAdvertisementCap } from './cap';
+import { pollServiceBindings } from './binding-watch';
 
 const CACHE_TTL_MS = 15 * 60 * 1000; // Refresh the monitored-CIDR list every 15 min.
 const SUPPRESS_WINDOW_MIN = 10;       // Skip external alerts within N min of a tool-driven toggle.
@@ -68,6 +69,14 @@ export async function pollAccount(env: Env, acct: AccountRow): Promise<{ checked
   const nowMinute = Math.floor(Date.now() / 60000);
 
   await withApiGate({ env, accountId: acct.account_id, budget: acct.api_rate_limit_5min }, async () => {
+    // Service binding provisioning watch (self-throttled to a 5/15 min sweep).
+    // Runs before the CIDR logic so its early return can't skip it.
+    try {
+      await pollServiceBindings(env, acct);
+    } catch (err) {
+      errors.push(`${acct.account_id} bindings: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
     try {
       const cidrs = await getMonitoredCidrs(env, acct);
       if (!cidrs.length) return;

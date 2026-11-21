@@ -342,7 +342,11 @@ npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-query-api.sql
 npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-account-aggregation.sql
 npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-radar-debounce.sql
 npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-prefix-advertise-cap.sql
+npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-service-binding-watch.sql
 ```
+
+The service-binding-watch migration adds the tables behind the `binding_active` / `binding_stalled`
+notifications (see [Service binding provisioning alerts](#service-binding-provisioning-alerts)).
 
 The prefix-advertise-cap migration adds the per-account concurrent-advertisement limit, alert
 threshold percentage, and edge-trigger state used for the Advertised Cap card and cap notifications.
@@ -542,6 +546,25 @@ may advertise at once; **advertisements over the limit fail**. Prefix Manager tr
   when it drops back down, so you aren't spammed while hovering at the cap. The count is re-evaluated
   after advertise/bulk-advertise actions and by the Radar poller when an external advertise is detected.
 
+## Service binding provisioning alerts
+
+New service bindings start in a `provisioning` state and typically take 4–6 hours to become `active`.
+Prefix Manager watches **every** binding on each account (including ones created in the dashboard or
+via the API) and raises two subscribable events — tick them per channel under **Settings → (expand an
+account) → Event subscriptions**:
+
+- `binding_active` — a binding moved from provisioning to **active** (details include how long it took).
+- `binding_stalled` — a binding is **still provisioning after 24 hours**. Sent once; the binding keeps
+  being watched and `binding_active` still fires when it completes.
+
+The per-account poller sweeps bindings (one prefix list + one binding list per prefix, within the
+account's API budget) every **15 minutes**, or every **5 minutes** while any binding is provisioning.
+Bindings already active when first seen are recorded silently, so existing bindings never alert.
+Bindings created through this tool are tracked from the moment of creation; for bindings created
+elsewhere the provisioning clock starts at the first sweep that sees them (the API exposes no creation
+time), so durations and the 24h stall alert for those are approximate. Constants live in
+`src/binding-watch.ts`.
+
 ## Prefix State Query API (for external tooling)
 
 The Worker maintains a consolidated per-CIDR state snapshot in D1 (`prefix_radar_state`)
@@ -733,6 +756,7 @@ prefix-mgr/
 ├── migrate-query-api.sql       — Migration for existing deployments (Query API tables)
 ├── migrate-account-aggregation.sql — Migration for aggregate preferences and account-scoped activity
 ├── migrate-radar-debounce.sql  — Migration adding poller debounce columns to prefix_radar_state
+├── migrate-service-binding-watch.sql — Migration adding service binding provisioning-watch tables
 └── src/
     ├── index.ts                — Hono app, chanfana OpenAPI setup, route registration
     ├── helpers.ts              — Shared helpers (getToken, logActivity, resolveAccount)
@@ -742,6 +766,7 @@ prefix-mgr/
     ├── webhooks.ts             — Inbound Cloudflare webhook handler + payload parser
     ├── types.ts                — TypeScript interfaces
     ├── api.ts                  — Cloudflare API helpers
+    ├── binding-watch.ts        — Service binding provisioning → active watch (binding_active / binding_stalled)
     ├── schemas/                — Zod schemas for request/response validation & OpenAPI generation
     │   ├── common.ts           — Shared schemas (error responses, account_id query)
     │   ├── accounts.ts         — Account & token schemas
@@ -786,6 +811,9 @@ One row per notification delivery attempt; tracks status (queued/sent/retrying/f
 Consolidated per-CIDR state and a cache of the CIDR set to poll per account. `prefix_radar_state` holds the Radar-observed global BGP state (authoritative `announced` flag) augmented with the control-plane `cf_advertised` flag and inbound-webhook provenance (`source`, `last_webhook_at`, `last_webhook_event`).
 
 The poller debounces its `announced` signal to avoid flapping on transient Radar realtime jitter. For each CIDR it queries Cloudflare Radar's real-time BGP routes, filters the returned routes/origins to the **exact** queried prefix (so an aggregate and its more-specifics don't contaminate each other), and treats the prefix as announced only when peer visibility clears a minimum threshold (`MIN_VISIBILITY`). A change from the committed state must then persist for `CONFIRM_POLLS` consecutive polls — tracked in the `pending_announced` / `pending_count` / `pending_since` columns — before it is committed and an `external_advertise` / `external_withdraw` event is emitted. This means a genuine change is reported after up to `CONFIRM_POLLS` polls (and, when many CIDRs are sliced across ticks, proportionally longer); both thresholds are constants in `src/poller.ts`.
+
+### `service_binding_state` / `binding_sweep_state`
+Last observed provisioning state of every service binding per user + account (`first_seen_at`, `became_active_at`, `stalled_notified`), and when each account's bindings were last swept. Drives the `binding_active` / `binding_stalled` notifications.
 
 ### `api_keys` / `webhook_endpoints` / `webhook_events`
 Per-account API keys for the Query API (SHA‑256 hashed), inbound webhook secrets (SHA‑256 hashed, matched against the `cf-webhook-auth` header), and an audit log of raw inbound webhook payloads.

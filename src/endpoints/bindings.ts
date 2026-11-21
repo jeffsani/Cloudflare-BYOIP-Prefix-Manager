@@ -4,6 +4,7 @@ import type { Context } from 'hono';
 import type { Env } from '../types';
 import { getToken, logActivity, resolveAccount } from '../helpers';
 import { enqueueNotification } from '../queue';
+import { trackBinding, forgetBinding } from '../binding-watch';
 import {
   listServiceBindings,
   listServices,
@@ -151,6 +152,7 @@ export class CreateBinding extends OpenAPIRoute {
         user_email: email, account_id: acct.account_id, event_type: 'create_binding',
         title: body.cidr, details: bindCreateDetails,
       });
+      await trackBinding(c.env, email, acct.account_id, prefixId, result.result);
 
       return c.json({ ok: true, binding: result.result });
     } catch (e) {
@@ -208,6 +210,7 @@ export class DeleteBinding extends OpenAPIRoute {
         user_email: email, account_id: acct.account_id, event_type: 'delete_binding',
         title: bindingId, details: bindDeleteDetails,
       });
+      await forgetBinding(c.env, email, acct.account_id, bindingId);
 
       return c.json({ ok: true });
     } catch (e) {

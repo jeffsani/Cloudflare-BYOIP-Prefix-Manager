@@ -162,6 +162,36 @@ CREATE TABLE IF NOT EXISTS prefix_monitor_cache (
   UNIQUE(user_email, account_id)
 );
 
+-- Last observed provisioning state of every service binding, per user + account.
+-- Drives the binding_active (provisioning → active) and binding_stalled
+-- (still provisioning after 24h) notifications.
+CREATE TABLE IF NOT EXISTS service_binding_state (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_email        TEXT NOT NULL,
+  account_id        TEXT NOT NULL,
+  binding_id        TEXT NOT NULL,
+  prefix_id         TEXT NOT NULL DEFAULT '',
+  cidr              TEXT NOT NULL DEFAULT '',
+  service_name      TEXT NOT NULL DEFAULT '',
+  state             TEXT NOT NULL DEFAULT '',
+  first_seen_at     TEXT NOT NULL DEFAULT (datetime('now')),
+  became_active_at  TEXT,
+  stalled_notified  INTEGER NOT NULL DEFAULT 0,
+  last_seen_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_email, account_id, binding_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_service_binding_state_acct ON service_binding_state(user_email, account_id);
+
+-- When each account's service bindings were last swept (throttles the sweep).
+CREATE TABLE IF NOT EXISTS binding_sweep_state (
+  user_email  TEXT NOT NULL,
+  account_id  TEXT NOT NULL,
+  swept_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_email, account_id)
+);
+
 -- ─── Machine-facing integrations ────────────────────────────────────
 -- API keys for the Query API (read-only or admin scope). One key is scoped to a
 -- single Cloudflare account; only the SHA-256 hash of the key is stored (plaintext shown once).

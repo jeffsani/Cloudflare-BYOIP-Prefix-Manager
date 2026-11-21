@@ -9166,6 +9166,8 @@ export function renderDashboard(userEmail: string): string {
         'delete_bgp_prefix': { label: 'Delete', css: 'al-badge-red' },
         'create_binding': { label: 'Create', css: 'al-badge-blue' },
         'delete_binding': { label: 'Delete', css: 'al-badge-red' },
+        'binding_active': { label: 'Active', css: 'al-badge-green' },
+        'binding_stalled': { label: 'Stalled', css: 'al-badge-yellow' },
         'create_delegation': { label: 'Create', css: 'al-badge-blue' },
         'delete_delegation': { label: 'Delete', css: 'al-badge-red' },
         'create_address_map': { label: 'Create', css: 'al-badge-blue' },
@@ -9203,6 +9205,7 @@ export function renderDashboard(userEmail: string): string {
         'webhook_advertise': 'Prefixes', 'webhook_withdraw': 'Prefixes',
         'create_bgp_prefix': 'Prefixes', 'delete_bgp_prefix': 'Prefixes',
         'create_binding': 'SVC Bindings', 'delete_binding': 'SVC Bindings',
+        'binding_active': 'SVC Bindings', 'binding_stalled': 'SVC Bindings',
         'create_delegation': 'Delegations', 'delete_delegation': 'Delegations',
         'create_address_map': 'Address Maps', 'update_address_map': 'Address Maps', 'delete_address_map': 'Address Maps',
         'rir_ensure_route': 'RIR', 'rir_ensure_autnum': 'RIR'
