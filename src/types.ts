@@ -196,6 +196,8 @@ export const NOTIFICATION_EVENTS: Record<string, string> = {
   delete_bgp_prefix: 'BGP sub-prefix deleted',
   create_binding: 'Service binding created',
   delete_binding: 'Service binding deleted',
+  binding_active: 'Service binding active (provisioning complete)',
+  binding_stalled: 'Service binding still provisioning after 24h',
   create_delegation: 'Delegation created',
   delete_delegation: 'Delegation deleted',
   update_description: 'Description updated',
