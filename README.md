@@ -347,6 +347,9 @@ npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-service-binding-wa
 
 The service-binding-watch migration adds the tables behind the `binding_active` / `binding_stalled`
 notifications (see [Service binding provisioning alerts](#service-binding-provisioning-alerts)).
+If it is missed, the Worker creates these tables itself on the first poll (`CREATE TABLE IF NOT
+EXISTS`, once per isolate); running the migration is still recommended. If the tables can't be
+created, the poller logs `binding watch disabled: …` in Workers Observability.
 
 The prefix-advertise-cap migration adds the per-account concurrent-advertisement limit, alert
 threshold percentage, and edge-trigger state used for the Advertised Cap card and cap notifications.
