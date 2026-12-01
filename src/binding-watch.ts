@@ -9,6 +9,52 @@ const PENDING_SWEEP_INTERVAL_MIN = 5;  // Faster cadence while any binding is st
 const STALL_HOURS = 24;                // Notify once if a binding is still provisioning after this long.
 const ACTIVE_STATE = 'active';
 
+// Mirrors migrate-service-binding-watch.sql / schema.sql. Applied lazily by
+// ensureBindingWatchSchema so a missed migration can't silently disable the watch.
+export const BINDING_WATCH_SCHEMA_SQL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS service_binding_state (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_email        TEXT NOT NULL,
+    account_id        TEXT NOT NULL,
+    binding_id        TEXT NOT NULL,
+    prefix_id         TEXT NOT NULL DEFAULT '',
+    cidr              TEXT NOT NULL DEFAULT '',
+    service_name      TEXT NOT NULL DEFAULT '',
+    state             TEXT NOT NULL DEFAULT '',
+    first_seen_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    became_active_at  TEXT,
+    stalled_notified  INTEGER NOT NULL DEFAULT 0,
+    last_seen_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(user_email, account_id, binding_id)
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_service_binding_state_acct ON service_binding_state(user_email, account_id)',
+  `CREATE TABLE IF NOT EXISTS binding_sweep_state (
+    user_email  TEXT NOT NULL,
+    account_id  TEXT NOT NULL,
+    swept_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(user_email, account_id)
+  )`,
+];
+
+// Self-heal for databases that never got migrate-service-binding-watch.sql.
+// Idempotent (IF NOT EXISTS) and guarded so it runs at most once per isolate.
+let bindingWatchSchemaEnsured: Promise<void> | null = null;
+
+export function ensureBindingWatchSchema(db: D1Database): Promise<void> {
+  if (!bindingWatchSchemaEnsured) {
+    bindingWatchSchemaEnsured = db
+      .batch(BINDING_WATCH_SCHEMA_SQL.map((sql) => db.prepare(sql)))
+      .then(() => undefined)
+      .catch((e) => {
+        // Reset so a later call can retry if this attempt failed for a transient reason.
+        bindingWatchSchemaEnsured = null;
+        throw e;
+      });
+  }
+  return bindingWatchSchemaEnsured;
+}
+
 interface BindingStateRow {
   state: string;
   first_seen_at: string;
@@ -79,6 +125,13 @@ async function sweepDue(env: Env, acct: AccountRow): Promise<boolean> {
  */
 export async function pollServiceBindings(env: Env, acct: AccountRow): Promise<void> {
   if (!acct.api_token || !acct.account_id) return;
+  try {
+    await ensureBindingWatchSchema(env.DB);
+  } catch (err) {
+    const msg = `binding watch disabled: ${err instanceof Error ? err.message : String(err)}`;
+    console.error(msg);
+    throw new Error(msg);
+  }
   if (!(await sweepDue(env, acct))) return;
 
   const prefixes = await listPrefixes(acct.account_id, acct.api_token);
@@ -169,6 +222,7 @@ export async function trackBinding(
 ): Promise<void> {
   if (!b?.id) return;
   try {
+    await ensureBindingWatchSchema(env.DB);
     await env.DB.prepare(
       `INSERT INTO service_binding_state
          (user_email, account_id, binding_id, prefix_id, cidr, service_name, state, became_active_at)
