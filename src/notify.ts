@@ -63,25 +63,14 @@ export async function sendPagerDuty(
 /**
  * Send an email via the Resend API. Requires RESEND_API_KEY + ALERT_FROM_EMAIL.
  */
-export async function sendEmail(
+async function sendResendEmail(
   env: Env,
   to: string,
-  payload: NotificationPayload,
+  subject: string,
+  html: string,
 ): Promise<{ ok: boolean; error?: string }> {
   if (!env.RESEND_API_KEY) return { ok: false, error: 'RESEND_API_KEY not configured' };
   if (!env.ALERT_FROM_EMAIL) return { ok: false, error: 'ALERT_FROM_EMAIL not configured' };
-
-  const subject = `Prefix Manager: ${payload.event_label}`;
-  const html =
-    `<h2>Prefix Manager Notification</h2>` +
-    `<p><strong>${escapeHtml(payload.event_label)}</strong></p>` +
-    `<table cellpadding="6" style="border-collapse:collapse;font-family:sans-serif;font-size:14px">` +
-    `<tr><td><b>Event</b></td><td>${escapeHtml(payload.event_label)}</td></tr>` +
-    `<tr><td><b>Account</b></td><td>${escapeHtml(payload.account_id)}</td></tr>` +
-    `<tr><td><b>Summary</b></td><td>${escapeHtml(payload.title)}</td></tr>` +
-    `<tr><td><b>Details</b></td><td>${escapeHtml(payload.details)}</td></tr>` +
-    `<tr><td><b>Time</b></td><td>${escapeHtml(payload.timestamp)}</td></tr>` +
-    `</table>`;
 
   try {
     const resp = await fetch('https://api.resend.com/emails', {
@@ -103,6 +92,58 @@ export async function sendEmail(
 }
 
 /**
+ * Send an email via Cloudflare Email Sending (the send_email binding). Requires
+ * the SEND_EMAIL binding + ALERT_FROM_EMAIL as an approved sender.
+ */
+async function sendCfEmail(
+  env: Env,
+  to: string,
+  subject: string,
+  html: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!env.SEND_EMAIL) return { ok: false, error: 'SEND_EMAIL binding not configured (add a [[send_email]] binding named "SEND_EMAIL" to wrangler.toml)' };
+  if (!env.ALERT_FROM_EMAIL) return { ok: false, error: 'ALERT_FROM_EMAIL not configured' };
+
+  try {
+    await env.SEND_EMAIL.send({
+      from: { name: 'Prefix Manager', email: env.ALERT_FROM_EMAIL },
+      to,
+      subject,
+      html,
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Send an email via the channel's configured provider ("cloudflare" for
+ * Cloudflare Email Sending, otherwise Resend).
+ */
+export async function sendEmail(
+  env: Env,
+  to: string,
+  payload: NotificationPayload,
+  provider?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const subject = `Prefix Manager: ${payload.event_label}`;
+  const html =
+    `<h2>Prefix Manager Notification</h2>` +
+    `<p><strong>${escapeHtml(payload.event_label)}</strong></p>` +
+    `<table cellpadding="6" style="border-collapse:collapse;font-family:sans-serif;font-size:14px">` +
+    `<tr><td><b>Event</b></td><td>${escapeHtml(payload.event_label)}</td></tr>` +
+    `<tr><td><b>Account</b></td><td>${escapeHtml(payload.account_id)}</td></tr>` +
+    `<tr><td><b>Summary</b></td><td>${escapeHtml(payload.title)}</td></tr>` +
+    `<tr><td><b>Details</b></td><td>${escapeHtml(payload.details)}</td></tr>` +
+    `<tr><td><b>Time</b></td><td>${escapeHtml(payload.timestamp)}</td></tr>` +
+    `</table>`;
+
+  if (provider === 'cloudflare') return sendCfEmail(env, to, subject, html);
+  return sendResendEmail(env, to, subject, html);
+}
+
+/**
  * Dispatch a notification through a single channel based on its type.
  */
 export async function dispatchToChannel(
@@ -119,7 +160,7 @@ export async function dispatchToChannel(
       return sendPagerDuty(channel.config.integration_key, payload);
     case 'email':
       if (!channel.config.email) return { ok: false, error: 'Email address missing' };
-      return sendEmail(env, channel.config.email, payload);
+      return sendEmail(env, channel.config.email, payload, channel.config.provider);
     default:
       return { ok: false, error: `Unknown channel type: ${(channel as { type: string }).type}` };
   }

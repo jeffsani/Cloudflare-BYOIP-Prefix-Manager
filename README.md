@@ -280,7 +280,9 @@ If you plan to use inbound webhooks, Logpush, or the Query API, you must create 
 
 ### 6. (Optional) Set up notification secrets
 
-If you enabled notifications in step 3 and want email delivery via [Resend](https://resend.com):
+If you enabled notifications in step 3 and want email delivery, each email channel picks a
+provider: **Resend** (via the Resend API) or **Cloudflare Email** (via the `send_email`
+binding declared in `wrangler.toml`). For Resend:
 
 1. Create the notification queues:
    ```bash
@@ -502,14 +504,18 @@ npx wrangler queues create prefix-mgr-notifications-dlq
 The producer/consumer/DLQ bindings and the `* * * * *` cron trigger are already declared in
 `wrangler.toml`.
 
-### 2. Configure email delivery (Resend)
+### 2. Configure email delivery
 
-Email channels use the [Resend](https://resend.com) API:
+Email channels support two providers, chosen per channel (**Send via** in the channel form):
 
-```bash
-npx wrangler secret put RESEND_API_KEY
-# ALERT_FROM_EMAIL is set in wrangler.toml ([vars]) — change it to a verified sender.
-```
+- **Resend** (default) — uses the [Resend](https://resend.com) API:
+  ```bash
+  npx wrangler secret put RESEND_API_KEY
+  # ALERT_FROM_EMAIL is set in wrangler.toml ([vars]) — change it to a verified sender.
+  ```
+- **Cloudflare Email** — uses the `send_email` binding (`SEND_EMAIL`, already declared in
+  `wrangler.toml`). `ALERT_FROM_EMAIL` must be an approved sender on an Email Sending domain
+  for your account, and each channel recipient must be a verified destination address.
 
 Webhook and PagerDuty channels need no server-side secrets.
 

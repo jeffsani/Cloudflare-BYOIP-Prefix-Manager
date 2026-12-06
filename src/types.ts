@@ -8,6 +8,10 @@ export interface Env {
   NOTIFY_QUEUE: Queue<NotifyMessage>;
   RESEND_API_KEY?: string;
   ALERT_FROM_EMAIL?: string;
+  // Email Workers send_email binding — used by email notification channels
+  // whose provider is "cloudflare". ALERT_FROM_EMAIL must be an approved
+  // sender on an Email Sending domain for this account.
+  SEND_EMAIL?: SendEmail;
 
   // ─── Workers platform: cache + coordination (all optional / fail-open) ───
   // Workers KV namespace used as a read-through cache for slow, read-heavy
@@ -133,8 +137,8 @@ export interface NotificationChannel {
   account_id: string;
   type: ChannelType;
   name: string;
-  /** {url, token} for webhook, {integration_key} for pagerduty, {email} for email. */
-  config: { url?: string; token?: string; integration_key?: string; email?: string };
+  /** {url, token} for webhook, {integration_key} for pagerduty, {email, provider} for email. */
+  config: { url?: string; token?: string; integration_key?: string; email?: string; provider?: string };
   enabled: boolean;
   created_at?: string;
 }

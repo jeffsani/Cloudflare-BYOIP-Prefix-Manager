@@ -32,6 +32,13 @@ database_name = "prefix-mgr-db"
 # Replace with your D1 database ID after running: npx wrangler d1 create prefix-mgr-db
 database_id = "YOUR_D1_DATABASE_ID"
 
+# Email Workers — send_email binding used by email notification channels
+# configured with the "Cloudflare Email" provider (instead of Resend). The
+# ALERT_FROM_EMAIL sender must be an approved sender on an Email Sending
+# domain, and recipients must be verified destination addresses.
+[[send_email]]
+name = "SEND_EMAIL"
+
 # Workers KV — read-through cache for slow, read-heavy external/Cloudflare
 # lookups (RDAP, RPKI, IRR, RIPEstat visibility, looking-glass routes, and
 # per-account zones/services/entitlements). Create it, then paste the id:

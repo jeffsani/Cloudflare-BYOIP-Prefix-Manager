@@ -373,7 +373,7 @@ export function renderDashboard(userEmail: string): string {
           <div class="arch-layer" style="flex-direction:column">
             <div class="arch-group-label">External services</div>
             <div style="text-align:center">
-              <span class="arch-chip">Cloudflare API</span><span class="arch-chip">Cloudflare Audit Logs</span><span class="arch-chip">Cloudflare Radar</span><span class="arch-chip">RIPEstat</span><span class="arch-chip">IRRexplorer</span><span class="arch-chip">RDAP</span><span class="arch-chip">ARIN Reg-RWS / Whois</span><span class="arch-chip">RIPE DB</span><span class="arch-chip">Resend (email)</span><span class="arch-chip">PagerDuty</span><span class="arch-chip">Webhooks</span>
+              <span class="arch-chip">Cloudflare API</span><span class="arch-chip">Cloudflare Audit Logs</span><span class="arch-chip">Cloudflare Radar</span><span class="arch-chip">RIPEstat</span><span class="arch-chip">IRRexplorer</span><span class="arch-chip">RDAP</span><span class="arch-chip">ARIN Reg-RWS / Whois</span><span class="arch-chip">RIPE DB</span><span class="arch-chip">Resend (email)</span><span class="arch-chip">Email Workers (email)</span><span class="arch-chip">PagerDuty</span><span class="arch-chip">Webhooks</span>
             </div>
           </div>
         </div>
@@ -2229,7 +2229,8 @@ export function renderDashboard(userEmail: string): string {
         channels.forEach(function(ch) {
           var cfg = ch.config || {};
           var target = cfg.email || cfg.url || cfg.integration_key || '';
-          var typeBadge = '<span class="text-[10px] px-1.5 py-0.5 rounded bg-blue-900 text-blue-300 uppercase font-semibold">' + escHtml(ch.type) + '</span>';
+          var typeBadge = '<span class="text-[10px] px-1.5 py-0.5 rounded bg-blue-900 text-blue-300 uppercase font-semibold">' + escHtml(ch.type) + '</span>' +
+            (ch.type === 'email' ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-cf-border text-cf-gray uppercase font-semibold">' + escHtml(cfg.provider === 'cloudflare' ? 'cloudflare' : 'resend') + '</span>' : '');
           html += '<div class="flex items-center gap-3 px-3 py-2 rounded-lg border border-cf-border">' +
             typeBadge +
             '<span class="text-sm font-medium" style="color:var(--text-strong)">' + escHtml(ch.name) + '</span>' +
@@ -2246,6 +2247,11 @@ export function renderDashboard(userEmail: string): string {
           if (ch.type === 'email') {
             editFields += '<div><label class="block text-xs font-medium text-cf-gray mb-1">Email address</label>' +
               '<input id="ch-edit-f1-' + ch.id + '" type="text" value="' + escAttr(cfg.email || '') + '" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="alerts@example.com"></div>';
+            editFields += '<div><label class="block text-xs font-medium text-cf-gray mb-1">Send via</label>' +
+              '<select id="ch-edit-prov-' + ch.id + '" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white">' +
+                '<option value="resend"' + (cfg.provider === 'cloudflare' ? '' : ' selected') + '>Resend</option>' +
+                '<option value="cloudflare"' + (cfg.provider === 'cloudflare' ? ' selected' : '') + '>Cloudflare Email</option>' +
+              '</select></div>';
           } else if (ch.type === 'webhook') {
             editFields += '<div><label class="block text-xs font-medium text-cf-gray mb-1">Webhook URL</label>' +
               '<input id="ch-edit-f1-' + ch.id + '" type="text" value="' + escAttr(cfg.url || '') + '" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="https://…"></div>';
@@ -2277,6 +2283,11 @@ export function renderDashboard(userEmail: string): string {
       html += '<div id="notif-f1-wrap-' + aid + '"><label class="block text-xs font-medium text-cf-gray mb-1" id="notif-f1-label-' + aid + '">Email address</label><input id="notif-f1-' + aid + '" type="text" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="alerts@example.com"></div>';
       html += '</div>';
       html += '<div id="notif-f2-wrap-' + aid + '" class="hidden"><label class="block text-xs font-medium text-cf-gray mb-1">Token (optional)</label><div class="secret-wrap"><input id="notif-f2-' + aid + '" type="password" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="Bearer token">' + secretEyeHtml('') + '</div></div>';
+      html += '<div id="notif-prov-wrap-' + aid + '"><label class="block text-xs font-medium text-cf-gray mb-1">Send via</label>' +
+        '<select id="notif-prov-' + aid + '" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white">' +
+          '<option value="resend">Resend (RESEND_API_KEY)</option>' +
+          '<option value="cloudflare">Cloudflare Email (send_email binding)</option>' +
+        '</select></div>';
       html += '<div class="flex gap-2 items-center">' +
         '<button onclick="addNotifChannel(\\'' + aid + '\\')" class="px-3 py-1 bg-cf-orange text-white text-xs font-semibold rounded-lg hover:opacity-90">Save Channel</button>' +
         '<button onclick="hideNotifChannelForm(\\'' + aid + '\\')" class="px-3 py-1 text-xs text-cf-gray hover:text-white">Cancel</button>' +
@@ -2324,6 +2335,8 @@ export function renderDashboard(userEmail: string): string {
       var f1label = document.getElementById('notif-f1-label-' + accountId);
       var f1 = document.getElementById('notif-f1-' + accountId);
       var f2wrap = document.getElementById('notif-f2-wrap-' + accountId);
+      var provWrap = document.getElementById('notif-prov-wrap-' + accountId);
+      if (provWrap) provWrap.classList.toggle('hidden', t !== 'email');
       if (t === 'email') { f1label.textContent = 'Email address'; f1.placeholder = 'alerts@example.com'; f2wrap.classList.add('hidden'); }
       else if (t === 'webhook') { f1label.textContent = 'Webhook URL'; f1.placeholder = 'https://…'; f2wrap.classList.remove('hidden'); }
       else { f1label.textContent = 'Integration key'; f1.placeholder = 'PagerDuty integration key'; f2wrap.classList.add('hidden'); }
@@ -2335,7 +2348,11 @@ export function renderDashboard(userEmail: string): string {
       var f1 = document.getElementById('notif-f1-' + accountId).value.trim();
       var f2 = document.getElementById('notif-f2-' + accountId).value.trim();
       var config = {};
-      if (type === 'email') config.email = f1;
+      if (type === 'email') {
+        config.email = f1;
+        var provSel = document.getElementById('notif-prov-' + accountId);
+        config.provider = provSel ? provSel.value : 'resend';
+      }
       else if (type === 'webhook') { config.url = f1; if (f2) config.token = f2; }
       else config.integration_key = f1;
       if (!f1) { showInlineMsg('notif-msg-' + accountId, 'Enter the channel target.', 'error'); return; }
@@ -2381,7 +2398,11 @@ export function renderDashboard(userEmail: string): string {
       var name = (document.getElementById('ch-edit-name-' + channelId).value || '').trim();
       var f1 = (document.getElementById('ch-edit-f1-' + channelId).value || '').trim();
       var config = {};
-      if (channelType === 'email') { config.email = f1; }
+      if (channelType === 'email') {
+        config.email = f1;
+        var provEl = document.getElementById('ch-edit-prov-' + channelId);
+        config.provider = provEl ? provEl.value : 'resend';
+      }
       else if (channelType === 'webhook') {
         config.url = f1;
         var f2El = document.getElementById('ch-edit-f2-' + channelId);

@@ -29,6 +29,7 @@ export async function createChannel(
   if (type === 'webhook' && !config.url) return { ok: false, error: 'Webhook URL required' };
   if (type === 'pagerduty' && !config.integration_key) return { ok: false, error: 'PagerDuty integration key required' };
   if (type === 'email' && !config.email) return { ok: false, error: 'Email address required' };
+  if (type === 'email') config.provider = config.provider === 'cloudflare' ? 'cloudflare' : 'resend';
   const name = (body.name || '').trim() || type;
 
   const res = await env.DB.prepare(
