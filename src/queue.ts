@@ -42,7 +42,7 @@ export async function enqueueNotification(env: Env, input: NotificationInput): P
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')`
       ).bind(
         input.user_email, input.account_id, input.event_type, input.title, input.details || '',
-        ch.id, ch.type, JSON.stringify(payload),
+        ch.id, ch.type, JSON.stringify({ ...payload, delivery_id: `msg_${crypto.randomUUID().replace(/-/g, '')}` }),
       ).run();
       const logId = res.meta.last_row_id as number;
 
@@ -111,7 +111,9 @@ async function deliver(env: Env, logId: number): Promise<void> {
     return;
   }
 
-  const res = await dispatchToChannel(env, mapChannel(channel), log.payload as unknown as NotificationPayload);
+  // Rows queued before delivery IDs existed get a stable one derived from the row.
+  const payload = { delivery_id: `msg_log${logId}`, ...(log.payload as unknown as NotificationPayload) };
+  const res = await dispatchToChannel(env, mapChannel(channel), payload);
 
   if (res.ok) {
     await env.DB.prepare(

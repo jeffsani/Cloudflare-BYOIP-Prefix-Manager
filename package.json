@@ -9,7 +9,8 @@
     "db:create": "wrangler d1 create prefix-mgr-db",
     "db:init": "wrangler d1 execute prefix-mgr-db --local --file=schema.sql",
     "db:init:remote": "wrangler d1 execute prefix-mgr-db --remote --file=schema.sql",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "chanfana": "^3.4.0",
@@ -19,6 +20,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260706.0",
     "typescript": "^5.9.3",
+    "vitest": "^5.1.1",
     "wrangler": "^4.127.0"
   },
   "allowScripts": {

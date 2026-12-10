@@ -148,9 +148,38 @@ CREATE TABLE IF NOT EXISTS prefix_radar_state (
   pending_announced  INTEGER,             -- candidate announced value awaiting confirmation
   pending_count      INTEGER NOT NULL DEFAULT 0, -- consecutive polls the candidate has held
   pending_since      TEXT,                -- when the current candidate was first observed
+  -- Propagation alerts (propagation_*): debounce + edge-trigger state as JSON,
+  -- and when the tool/control plane last withdrew the prefix (stale-route check).
+  prop_alert_state        TEXT NOT NULL DEFAULT '{}',
+  last_withdraw_intent_at TEXT,
   updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(account_id, cidr)
 );
+
+-- Radar realtime snapshots per monitored CIDR, captured by the poller from the
+-- same API call it already makes (no extra budget). Written on change (announced,
+-- origin, dominant/significant transits, visibility +-5pp) plus an hourly
+-- heartbeat. Drives the Looking Glass History tab and propagation baselines.
+-- Purged with the account's activity_retention_days.
+CREATE TABLE IF NOT EXISTS prefix_bgp_history (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id            TEXT NOT NULL,
+  cidr                  TEXT NOT NULL,
+  observed_at           TEXT NOT NULL DEFAULT (datetime('now')),
+  announced             INTEGER NOT NULL DEFAULT 0,
+  origin_asn            INTEGER,
+  visibility            REAL NOT NULL DEFAULT 0,   -- 0..1 peer visibility ratio
+  visible_peers         INTEGER NOT NULL DEFAULT 0,
+  total_peers           INTEGER NOT NULL DEFAULT 0,
+  route_count           INTEGER NOT NULL DEFAULT 0, -- exact-prefix routes seen
+  collectors_seeing     INTEGER NOT NULL DEFAULT 0,
+  transit_counts        TEXT NOT NULL DEFAULT '{}', -- JSON {asn: pathCount}, top 20
+  dominant_transit_asn  INTEGER,
+  dominant_share        REAL NOT NULL DEFAULT 0,
+  kind                  TEXT NOT NULL DEFAULT 'change' -- change|heartbeat
+);
+
+CREATE INDEX IF NOT EXISTS idx_prefix_bgp_history_acct_cidr ON prefix_bgp_history(account_id, cidr, observed_at);
 
 -- Cache of the CIDR set to monitor per account (refreshed infrequently to save API budget).
 CREATE TABLE IF NOT EXISTS prefix_monitor_cache (

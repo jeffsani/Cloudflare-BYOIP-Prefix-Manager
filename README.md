@@ -45,6 +45,7 @@ A Cloudflare Workers dashboard for viewing, managing, and monitoring BYOIP (Brin
 ![Activity Log](src/activity-log.png)
 
 ### Notifications
+- **Channels** — Email (Resend or Cloudflare Email), PagerDuty, and **webhook** (https only): sends the token as `Authorization: Bearer` (default) or in `cf-webhook-auth`, signs the request (HMAC-SHA256, Standard Webhooks HMAC or Ed25519, with secret rotation), or sends a Cloudflare Access service token. Optional mTLS client certificate. See [Webhook channels](#webhook-channels)
 - **Notifications Queue** — Delivery status (queued / sent / retrying / failed / dead-letter) is shown in the collapsible **Notifications Queue** panel on the dashboard, with a manual retry for dead-lettered/failed items
 
 ![Notifications Queue](src/notifications-queue.png)
@@ -298,7 +299,7 @@ binding declared in `wrangler.toml`). For Resend:
 
 3. Make sure `ALERT_FROM_EMAIL` in `wrangler.toml` `[vars]` is set to a verified sender address in your Resend account.
 
-Webhook and PagerDuty notification channels do not require any server-side secrets — they are configured per-account in the Settings panel after deployment.
+Webhook and PagerDuty notification channels do not require any server-side secrets — they are configured per-account in the Settings panel after deployment. Webhook mTLS client certificates are optional `[[mtls_certificates]]` bindings (see [Webhook channels](#webhook-channels)).
 
 ### 7. Local development
 
@@ -346,6 +347,8 @@ npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-radar-debounce.sql
 npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-prefix-advertise-cap.sql
 npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-service-binding-watch.sql
 ```
+
+Webhook channels are https only since the webhook security update: existing `http://` channels fail delivery with `Webhook URL must use https; edit the channel to fix it` until their URL is changed, and redirects are no longer followed. Existing channels keep sending their token as `Authorization: Bearer`. No migration is needed.
 
 The service-binding-watch migration adds the tables behind the `binding_active` / `binding_stalled`
 notifications (see [Service binding provisioning alerts](#service-binding-provisioning-alerts)).
@@ -526,6 +529,33 @@ In **Settings → (expand an account)** you can:
 - Set the **Prefix advertisement limit** (default 100) — the concurrent-advertisement cap for the account, and the **alert threshold %** (default 80) at which an approaching-cap notification fires. See [Advertised-prefix cap tracking](#advertised-prefix-cap-tracking).
 - Add **notification channels** (email / webhook / PagerDuty) and test them.
 - Choose, per event, which channels fire (**event subscriptions**) — including the `prefix_cap_threshold` and `prefix_cap_reached` events.
+
+### Webhook channels
+
+The body is a JSON `prefix_manager_event` (`type`, `event_type`, `event_label`, `account_id`, `title`, `details`, `timestamp`).
+
+- **Transport:** https only. http URLs are rejected on save, and existing http channels fail delivery with `Webhook URL must use https; edit the channel to fix it`. Redirects are not followed: a 3xx counts as a failure that shows the `Location`, so credentials never follow a redirect. Each attempt times out after 10 s. (The no-redirect rule and the timeout apply to PagerDuty and Resend calls too.)
+- **Delivery ID:** every request carries `prefix-mgr-id: msg_…`. The ID is unique per channel delivery and stays the same across queue retries, so receivers can drop duplicates.
+- `auth_header` decides how the secret (`token`) is used:
+  - `authorization` (default; also used by channels saved without `auth_header`): sent as `Authorization: Bearer <token>`.
+  - `cf-webhook-auth`: sent in the `cf-webhook-auth` header, like native Cloudflare webhooks.
+  - `signature`: never sent. `prefix-mgr-signature: t=<unix>,id=<delivery id>,v1=<hex>,v2=<hex>`, where `v1 = HMAC-SHA256(token, "<t>.<raw body>")` and `v2 = HMAC-SHA256(token, "<id>.<t>.<raw body>")`. Prefer v2.
+  - `standard`: [Standard Webhooks](https://www.standardwebhooks.com) HMAC. Headers are `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64 HMAC-SHA256(key, "<id>.<t>.<raw body>")>`, where `token` is `whsec_<base64 key>`. Verify with the official Standard Webhooks libraries.
+  - `standard-ed25519`: Standard Webhooks `v1a` asymmetric signatures (`webhook-signature: v1a,<base64 Ed25519 signature>`). The Worker generates the keypair and stores the private key (`whsk_…`), which is never returned by the API. The receiver only gets `public_key` (`whpk_<base64 raw 32-byte key>`).
+  - `access-service-token`: `CF-Access-Client-Id: <access_client_id>` and `CF-Access-Client-Secret: <token>`, for receivers behind Cloudflare Access.
+- Signing modes (`signature`, `standard`, `standard-ed25519`) generate a secret when `token` is empty and return it once (`secret` / `public_key` in the create/update response). Switching from a header mode to a signing mode always generates a new secret, because the old one has been sent in clear.
+- **Verifying:** recompute over the exact raw body, compare in constant time, accept a match on any listed signature, and reject timestamps older than about 5 minutes. Store `prefix-mgr-id` / `webhook-id` to drop replays and retries.
+- **Rotation:** `PUT /api/notifications/channels/:id` with `rotate: true` (or a new `token`) and `keep_previous_hours` (0–168, default 0). The replaced secret is kept as `previous_token` until `previous_until`. During that time every request carries one signature per secret (`v1`/`v2` pairs, or space-separated `webhook-signature` entries). The API never returns `previous_token`, only `previous_until`. In the UI: edit the channel → **Rotate secret / key** (default 24 h).
+- **mTLS:** `mtls` names an `MTLS_*` [mTLS certificate binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/mtls/) whose client certificate is presented. Upload the certificate and add the binding to `wrangler.toml` (see `wrangler.toml.example`):
+  ```bash
+  npx wrangler mtls-certificate upload --cert cert.pem --key key.pem --name soc-client
+  ```
+  ```toml
+  [[mtls_certificates]]
+  binding = "MTLS_SOC"
+  certificate_id = "<id printed by the upload>"
+  ```
+  After a deploy, the binding shows up under **Enable mTLS** in the webhook channel form (`GET /api/notifications/channels` returns `mtls_certificates`). If a channel's binding is removed, its deliveries fail with a clear error until the binding is restored or mTLS is turned off. Not usable towards receivers that are proxied zones on Cloudflare (HTTP 520).
 
 ### How external detection works
 
@@ -762,6 +792,7 @@ prefix-mgr/
 ├── tsconfig.json
 ├── wrangler.toml.example
 ├── schema.sql                  — Full database schema
+├── test/                       — Vitest unit tests (npm test)
 ├── migrate-query-api.sql       — Migration for existing deployments (Query API tables)
 ├── migrate-account-aggregation.sql — Migration for aggregate preferences and account-scoped activity
 ├── migrate-radar-debounce.sql  — Migration adding poller debounce columns to prefix_radar_state
@@ -776,6 +807,8 @@ prefix-mgr/
     ├── types.ts                — TypeScript interfaces
     ├── api.ts                  — Cloudflare API helpers
     ├── binding-watch.ts        — Service binding provisioning → active watch (binding_active / binding_stalled)
+    ├── notify.ts / queue.ts    — Channel delivery (email, PagerDuty, webhook incl. mTLS); queue producer/consumer
+    ├── webhook-signing.ts      — Outbound webhook signatures (prefix-mgr, Standard Webhooks HMAC/Ed25519), secret generation, rotation
     ├── schemas/                — Zod schemas for request/response validation & OpenAPI generation
     │   ├── common.ts           — Shared schemas (error responses, account_id query)
     │   ├── accounts.ts         — Account & token schemas

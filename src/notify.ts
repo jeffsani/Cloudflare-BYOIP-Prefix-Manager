@@ -1,30 +1,101 @@
 import type { Env, NotificationChannel, NotificationPayload } from './types';
+import { DEFAULT_AUTH_HEADER } from './types';
+import { legacySignature, standardSignature, ed25519Signature } from './webhook-signing';
 
-/**
- * POST a JSON payload to an arbitrary webhook URL. If a bearer token is
- * provided, it is sent as an `Authorization: Bearer <token>` header.
- */
-export async function sendWebhook(
-  url: string,
-  payload: NotificationPayload,
-  token?: string,
-): Promise<{ ok: boolean; error?: string }> {
+type Result = { ok: boolean; error?: string };
+
+type FetchFn = (url: string, init?: RequestInit) => Promise<Response>;
+
+export const DELIVERY_TIMEOUT_MS = 10_000;
+
+/** POST without following redirects (credentials must not follow a 3xx elsewhere), with a delivery timeout. */
+async function postJson(url: string, body: unknown, extraHeaders: Record<string, string> = {}, fetcher: FetchFn = fetch): Promise<Result> {
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const resp = await fetch(url, {
+    const resp = await fetcher(url, {
       method: 'POST',
-      headers,
-      body: JSON.stringify({ type: 'prefix_manager_event', ...payload }),
+      headers: { 'Content-Type': 'application/json', ...extraHeaders },
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
     });
-    if (!resp.ok) {
-      const text = await resp.text();
-      return { ok: false, error: `HTTP ${resp.status}: ${text.slice(0, 200)}` };
+    if (resp.status >= 300 && resp.status < 400) {
+      return { ok: false, error: `HTTP ${resp.status}: redirect not followed (Location: ${resp.headers.get('location') || 'none'})` };
     }
+    if (!resp.ok) return { ok: false, error: `HTTP ${resp.status}: ${(await resp.text()).slice(0, 200)}` };
     return { ok: true };
   } catch (err) {
+    if (err instanceof Error && err.name === 'TimeoutError') return { ok: false, error: `Timed out after ${DELIVERY_TIMEOUT_MS / 1000}s` };
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+const MTLS_BINDING = /^MTLS_[A-Z0-9_]+$/;
+
+function mtlsFetcher(env: Env, name: string): FetchFn | null {
+  if (!MTLS_BINDING.test(name)) return null;
+  const b = (env as unknown as Record<string, unknown>)[name] as { fetch?: unknown } | undefined;
+  return b && typeof b.fetch === 'function' ? (b.fetch as FetchFn).bind(b) : null;
+}
+
+/** Names of the [[mtls_certificates]] bindings (MTLS_*) configured on this Worker. */
+export function mtlsBindings(env: Env): string[] {
+  return Object.keys(env).filter((k) => mtlsFetcher(env, k)).sort();
+}
+
+export const SIGNATURE_HEADER = 'prefix-mgr-signature';
+export const ID_HEADER = 'prefix-mgr-id';
+
+/** The current signing secret plus the previous one while its rotation grace period lasts. */
+export function activeSecrets(config: NotificationChannel['config'], now = Date.now()): string[] {
+  const { token, previous_token, previous_until } = config;
+  const out = token ? [token] : [];
+  if (previous_token && previous_until && Date.parse(previous_until) > now) out.push(previous_token);
+  return out;
+}
+
+/**
+ * Webhook delivery (https only, redirects not followed). Auth modes:
+ * `authorization` (default, Bearer) / `cf-webhook-auth` (like native Cloudflare webhooks) send the token;
+ * `signature` (prefix-mgr-signature), `standard` and `standard-ed25519` (Standard Webhooks) sign
+ * id + timestamp + body with every active secret; `access-service-token` sends CF-Access-Client-Id/Secret.
+ * Every request carries `prefix-mgr-id`, stable across retries of the same delivery.
+ * With `mtls` set, the request presents the client certificate of that MTLS_* binding.
+ */
+export async function sendWebhook(env: Env, channel: NotificationChannel, p: NotificationPayload): Promise<Result> {
+  const { url, token, mtls, access_client_id } = channel.config;
+  const auth_header = channel.config.auth_header || DEFAULT_AUTH_HEADER;
+  if (!url) return { ok: false, error: 'Webhook URL missing' };
+  let protocol = '';
+  try { protocol = new URL(url).protocol; } catch { /* invalid */ }
+  if (protocol !== 'https:') return { ok: false, error: 'Webhook URL must use https; edit the channel to fix it' };
+  let fetcher: FetchFn = fetch;
+  if (mtls) {
+    const f = mtlsFetcher(env, mtls);
+    if (!f) return { ok: false, error: `mTLS certificate binding ${mtls} is not configured on this Worker` };
+    fetcher = f;
+  }
+  const { delivery_id, ...rest } = p;
+  const body = JSON.stringify({ type: 'prefix_manager_event', ...rest });
+  const id = delivery_id || `msg_${crypto.randomUUID().replace(/-/g, '')}`;
+  const t = Math.floor(Date.now() / 1000);
+  const h: Record<string, string> = { [ID_HEADER]: id };
+  const secrets = activeSecrets(channel.config);
+  if (auth_header === 'standard' || auth_header === 'standard-ed25519') {
+    if (!secrets.length) return { ok: false, error: 'Signing secret missing' };
+    h['webhook-id'] = id;
+    h['webhook-timestamp'] = String(t);
+    h['webhook-signature'] = auth_header === 'standard'
+      ? await standardSignature(secrets, id, t, body) : await ed25519Signature(secrets, id, t, body);
+  } else if (auth_header === 'access-service-token') {
+    if (!token || !access_client_id) return { ok: false, error: 'Access service token client ID / secret missing' };
+    h['CF-Access-Client-Id'] = access_client_id;
+    h['CF-Access-Client-Secret'] = token;
+  } else if (token) {
+    if (auth_header === 'cf-webhook-auth') h['cf-webhook-auth'] = token;
+    else if (auth_header === 'signature') h[SIGNATURE_HEADER] = await legacySignature(secrets, id, t, body);
+    else h['Authorization'] = `Bearer ${token}`;
+  }
+  return postJson(url, body, h, fetcher);
 }
 
 /**
@@ -33,31 +104,19 @@ export async function sendWebhook(
 export async function sendPagerDuty(
   integrationKey: string,
   payload: NotificationPayload,
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const resp = await fetch('https://events.pagerduty.com/v2/enqueue', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        routing_key: integrationKey,
-        event_action: 'trigger',
-        dedup_key: `prefix-mgr-${payload.account_id}-${payload.event_type}-${payload.title}`,
-        payload: {
-          summary: `${payload.event_label}: ${payload.title}`,
-          source: `prefix-mgr/${payload.account_id}`,
-          severity: payload.event_type.startsWith('external_') ? 'warning' : 'info',
-          custom_details: payload,
-        },
-      }),
-    });
-    if (!resp.ok) {
-      const text = await resp.text();
-      return { ok: false, error: `HTTP ${resp.status}: ${text.slice(0, 200)}` };
-    }
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
+): Promise<Result> {
+  const { delivery_id: _d, ...details } = payload;
+  return postJson('https://events.pagerduty.com/v2/enqueue', {
+    routing_key: integrationKey,
+    event_action: 'trigger',
+    dedup_key: `prefix-mgr-${payload.account_id}-${payload.event_type}-${payload.title}`,
+    payload: {
+      summary: `${payload.event_label}: ${payload.title}`,
+      source: `prefix-mgr/${payload.account_id}`,
+      severity: payload.event_type.startsWith('external_') ? 'warning' : 'info',
+      custom_details: details,
+    },
+  });
 }
 
 /**
@@ -72,23 +131,8 @@ async function sendResendEmail(
   if (!env.RESEND_API_KEY) return { ok: false, error: 'RESEND_API_KEY not configured' };
   if (!env.ALERT_FROM_EMAIL) return { ok: false, error: 'ALERT_FROM_EMAIL not configured' };
 
-  try {
-    const resp = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${env.RESEND_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ from: env.ALERT_FROM_EMAIL, to: [to], subject, html }),
-    });
-    if (!resp.ok) {
-      const text = await resp.text();
-      return { ok: false, error: `HTTP ${resp.status}: ${text.slice(0, 200)}` };
-    }
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
+  return postJson('https://api.resend.com/emails', { from: env.ALERT_FROM_EMAIL, to: [to], subject, html },
+    { 'Authorization': `Bearer ${env.RESEND_API_KEY}` });
 }
 
 /**
@@ -153,8 +197,7 @@ export async function dispatchToChannel(
 ): Promise<{ ok: boolean; error?: string }> {
   switch (channel.type) {
     case 'webhook':
-      if (!channel.config.url) return { ok: false, error: 'Webhook URL missing' };
-      return sendWebhook(channel.config.url, payload, channel.config.token);
+      return sendWebhook(env, channel, payload);
     case 'pagerduty':
       if (!channel.config.integration_key) return { ok: false, error: 'PagerDuty integration key missing' };
       return sendPagerDuty(channel.config.integration_key, payload);

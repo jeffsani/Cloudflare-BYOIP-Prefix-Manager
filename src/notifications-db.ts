@@ -60,8 +60,18 @@ export function maskChannelConfig(c: NotificationChannel): NotificationChannel {
   if (c.type === 'pagerduty' && c.config.integration_key) {
     return { ...c, config: { integration_key: '••••' + c.config.integration_key.slice(-4) } };
   }
-  if (c.type === 'webhook' && c.config.token) {
-    return { ...c, config: { ...c.config, token: '••••' + c.config.token.slice(-4) } };
+  if (c.type === 'webhook') {
+    // The previous (rotated-out) secret is never returned; only when it stops being signed with.
+    const { previous_token, previous_until, ...config } = c.config;
+    const active = !!previous_token && !!previous_until && Date.parse(previous_until) > Date.now();
+    return {
+      ...c,
+      config: {
+        ...config,
+        ...(config.token ? { token: '••••' + config.token.slice(-4) } : {}),
+        ...(active ? { previous_until } : {}),
+      },
+    };
   }
   return c;
 }

@@ -1518,6 +1518,57 @@ export async function lookupRipestatVisibility(prefix: string): Promise<Ripestat
   return result;
 }
 
+// --- RIPEstat BGPlay (historical per-peer BGP replay) ---
+
+export interface BgplayPathState {
+  source_id: string;
+  target_prefix: string;
+  path: number[];
+  community?: string[];
+}
+
+export interface BgplayResponse {
+  resource: string;
+  query_starttime: string;
+  query_endtime: string;
+  initial_state: BgplayPathState[];
+  events: Array<{
+    seq?: number;
+    timestamp: string;
+    type: 'A' | 'W' | string;
+    attrs: BgplayPathState;
+  }>;
+  nodes: Array<{ as_number: number; owner: string }>;
+  sources: Array<{ id: string; as_number: number; ip: string; rrc: string }>;
+  targets: Array<{ prefix: string }>;
+}
+
+/**
+ * Fetch the RIS initial state plus every announce/withdraw for `prefix` within
+ * [start, end]. Times are ISO strings; RIPEstat interprets them as UTC.
+ */
+export async function fetchBgplay(prefix: string, startIso: string, endIso: string): Promise<BgplayResponse> {
+  const fmt = (iso: string) => iso.replace(/\.\d+Z?$/, '').replace(/Z$/, '');
+  // Heavy request (MBs for busy prefixes), so retry transient failures only once.
+  const r = await fetchExternalWithRetry(
+    `https://stat.ripe.net/data/bgplay/data.json?resource=${encodeURIComponent(prefix)}` +
+      `&starttime=${encodeURIComponent(fmt(startIso))}&endtime=${encodeURIComponent(fmt(endIso))}&sourceapp=prefix-mgr`,
+    {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'prefix-mgr/1.0 (Cloudflare Worker)',
+      },
+    },
+    1,
+  );
+  if (!r.ok) throw new Error(`RIPEstat BGPlay lookup failed: ${r.status}`);
+  const data = (await r.json()) as { status: string; messages?: unknown; data?: BgplayResponse };
+  if (data.status !== 'ok' || !data.data) {
+    throw new Error('RIPEstat BGPlay data unavailable');
+  }
+  return data.data;
+}
+
 // --- RDAP / Whois Lookup ---
 
 interface RdapEntity {

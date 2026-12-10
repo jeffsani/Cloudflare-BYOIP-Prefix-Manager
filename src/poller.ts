@@ -5,12 +5,15 @@ import { logActivity } from './helpers';
 import { safeParse } from './notifications-db';
 import { checkAdvertisementCap } from './cap';
 import { pollServiceBindings } from './binding-watch';
+import {
+  buildSnapshot, recordSample, evaluatePropagation, recordControlPlaneIntent, ensureBgpHistorySchema,
+  type RadarSnapshot,
+} from './bgp-history';
 
 const CACHE_TTL_MS = 15 * 60 * 1000; // Refresh the monitored-CIDR list every 15 min.
 const SUPPRESS_WINDOW_MIN = 10;       // Skip external alerts within N min of a tool-driven toggle.
 const BUDGET_FRACTION = 0.5;          // Use at most half the account's API budget for polling.
 const CONFIRM_POLLS = 3;              // Consecutive polls a changed state must hold before we commit + emit it.
-const MIN_VISIBILITY = 0.25;          // Min peer-visibility ratio to treat an exact-prefix origin as announced.
 
 export interface AccountRow {
   user_email: string;
@@ -91,9 +94,18 @@ export async function pollAccount(env: Env, acct: AccountRow): Promise<{ checked
       let advertiseEmitted = false;
       for (const cidr of slice) {
         try {
-          const observed = await observeRadarState(cidr, acct.api_token);
+          const { observed, snapshot } = await observeRadarState(cidr, acct.api_token);
           checked++;
           if (await reconcile(env, acct, cidr, observed)) advertiseEmitted = true;
+          // History + propagation alerts reuse the same Radar response (no extra
+          // API calls) and must never break advertisement reconciliation.
+          try {
+            await recordSample(env, acct.account_id, snapshot);
+            await evaluatePropagation(env, acct.account_id, snapshot,
+              (eventType, details) => maybeEmit(env, acct, cidr, eventType, details));
+          } catch (err) {
+            errors.push(`${acct.account_id} ${cidr} history: ${err instanceof Error ? err.message : String(err)}`);
+          }
         } catch (err) {
           errors.push(`${acct.account_id} ${cidr}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -137,7 +149,21 @@ async function getMonitoredCidrs(env: Env, acct: AccountRow): Promise<string[]> 
   // observation (which would confuse reconcile's first-observation logic).
   // `advertised` is null when the control-plane state is unknown (e.g. a parent
   // prefix with no BGP sub-prefixes to derive status from).
+  let intentTracking = true;
+  try {
+    await ensureBgpHistorySchema(env.DB);
+  } catch {
+    intentTracking = false;
+  }
   for (const [cidr, advertised] of advertisedByCidr) {
+    // Must run before cf_advertised is overwritten so a 1 → 0 flip is visible.
+    if (intentTracking) {
+      try {
+        await recordControlPlaneIntent(env.DB, acct.account_id, cidr, advertised);
+      } catch (err) {
+        console.error(`recordControlPlaneIntent failed for ${cidr}:`, err);
+      }
+    }
     await env.DB.prepare(
       `UPDATE prefix_radar_state SET cf_advertised = ?, updated_at = datetime('now')
        WHERE account_id = ? AND cidr = ?`
@@ -173,11 +199,6 @@ async function enumerateCidrs(acct: AccountRow): Promise<Map<string, boolean | n
   return out;
 }
 
-/** Normalize a CIDR for equality comparison (case-insensitive, trimmed). */
-function normalizeCidr(cidr: string): string {
-  return cidr.trim().toLowerCase();
-}
-
 /**
  * Query Radar for the current global BGP state of a CIDR.
  *
@@ -188,23 +209,15 @@ function normalizeCidr(cidr: string): string {
  * `announced` is then driven by peer visibility (a ratio from `prefix_origins`)
  * with an exact-match route count as a fallback, rather than the mere presence
  * of any route, which is too noisy on a single realtime sample.
+ * (See buildSnapshot; the richer snapshot feeds history + propagation alerts.)
  */
-async function observeRadarState(cidr: string, token: string): Promise<RadarState> {
+async function observeRadarState(cidr: string, token: string): Promise<{ observed: RadarState; snapshot: RadarSnapshot }> {
   const result = await lookupBgpRoutes(cidr, token);
-  const want = normalizeCidr(cidr);
-
-  const origins = (result.meta?.prefix_origins || []).filter((o) => normalizeCidr(o.prefix) === want);
-  const routes = (result.routes || []).filter((r) => normalizeCidr(r.prefix) === want);
-
-  // Prefer visibility from an exact-prefix origin; fall back to seeing any
-  // exact-prefix route when origin visibility data is unavailable.
-  const maxVisibility = origins.reduce((m, o) => Math.max(m, o.visibility ?? 0), 0);
-  const announced = maxVisibility >= MIN_VISIBILITY || routes.length > 0;
-
-  const origin_asn = origins.length
-    ? origins[0].origin
-    : (routes.length ? routes[0].as_path?.[routes[0].as_path.length - 1] ?? null : null);
-  return { announced, origin_asn: origin_asn ?? null, visible_routes: routes.length };
+  const snapshot = buildSnapshot(cidr, result);
+  return {
+    observed: { announced: snapshot.announced, origin_asn: snapshot.origin_asn, visible_routes: snapshot.route_count },
+    snapshot,
+  };
 }
 
 /** Outcome of applying an observation to the stored snapshot (pure, testable). */

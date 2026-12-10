@@ -2200,6 +2200,7 @@ export function renderDashboard(userEmail: string): string {
           fetch('/api/notifications/subscriptions' + qs).then(function(r){ return r.json(); })
         ]);
         var channels = results[0].channels || [];
+        _notifMtls = results[0].mtls_certificates || [];
         var events = results[1].events || {};
         var subs = results[1].subscriptions || [];
         el.innerHTML = renderNotifConfig(accountId, channels, events, subs);
@@ -2208,12 +2209,126 @@ export function renderDashboard(userEmail: string): string {
       }
     }
 
+    // ─── Webhook authentication / mTLS fields (shared by the add and edit forms) ───
+    // p = element id prefix ('notif-' add form, 'ch-edit-' edit form), s = id suffix (account id / channel id).
+    var _notifMtls = [];
+    var WH_INPUT = 'w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white';
+    var WH_SIGNING_MODES = ['signature', 'standard', 'standard-ed25519'];
+    var WH_AUTH_MODES = [
+      ['authorization', 'Authorization: Bearer', 'Bearer'],
+      ['cf-webhook-auth', 'cf-webhook-auth header (native Cloudflare)', 'cf-webhook-auth'],
+      ['signature', 'HMAC-SHA256 signature (prefix-mgr-signature)', 'HMAC signature'],
+      ['standard', 'Standard Webhooks HMAC (whsec_)', 'Standard Webhooks HMAC'],
+      ['standard-ed25519', 'Standard Webhooks Ed25519 (public key)', 'Standard Webhooks Ed25519'],
+      ['access-service-token', 'Cloudflare Access service token', 'Access service token']
+    ];
+    var WH_AUTH_TIP = '${infoTip('How the receiver authenticates Prefix Manager (https only, redirects are not followed, 10 s timeout). Every request carries <strong>prefix-mgr-id</strong>, a delivery ID that stays the same across retries: use it to drop duplicates.<br><strong>Bearer</strong> / <strong>cf-webhook-auth</strong>: the token is sent in that header.<br><strong>HMAC signature</strong>: prefix-mgr-signature: t=&lt;unix&gt;,id=&lt;id&gt;,v1=&lt;hex&gt;,v2=&lt;hex&gt; where v1 = HMAC-SHA256(secret, t.body) and v2 = HMAC-SHA256(secret, id.t.body).<br><strong>Standard Webhooks</strong>: webhook-id, webhook-timestamp and webhook-signature, signed with a whsec_ secret (HMAC) or an Ed25519 key whose whpk_ public key the receiver verifies with.<br><strong>Access service token</strong>: CF-Access-Client-Id / CF-Access-Client-Secret.<br>Signing modes generate a secret when the field is empty. <strong>Rotate</strong> keeps the previous secret valid for the hours given, so the receiver can switch over.')}';
+
+    function whAuthLabel(mode) {
+      var m = mode || 'authorization';
+      for (var i = 0; i < WH_AUTH_MODES.length; i++) if (WH_AUTH_MODES[i][0] === m) return WH_AUTH_MODES[i][2];
+      return m;
+    }
+
+    function whAuthSelectHtml(p, s, mode) {
+      var m = mode || 'authorization';
+      return '<div><label class="block text-xs font-medium text-cf-gray mb-1">Authentication' + WH_AUTH_TIP + '</label>' +
+        '<select id="' + p + 'auth-' + s + '" onchange="onWhAuthMode(\\'' + p + '\\',\\'' + s + '\\')" class="' + WH_INPUT + '">' +
+        WH_AUTH_MODES.map(function(o) { return '<option value="' + o[0] + '"' + (o[0] === m ? ' selected' : '') + '>' + escHtml(o[1]) + '</option>'; }).join('') +
+        '</select></div>';
+    }
+
+    // Access client ID, mTLS picker and (edit form only) rotation controls.
+    function whExtraFieldsHtml(p, s, cfg, aid, editing) {
+      var mt = cfg.mtls || '';
+      var known = !!mt && _notifMtls.indexOf(mt) >= 0;
+      var html = '<div id="' + p + 'acid-wrap-' + s + '" class="hidden"><label class="block text-xs font-medium text-cf-gray mb-1">Access client ID</label>' +
+        '<input id="' + p + 'acid-' + s + '" type="text" value="' + escAttr(cfg.access_client_id || '') + '" class="' + WH_INPUT + '" placeholder="….access"></div>';
+      html += '<div><label class="flex items-center gap-1 text-xs font-medium text-cf-gray mb-1"><input type="checkbox" id="' + p + 'mtls-on-' + s + '" onchange="onWhMtlsToggle(\\'' + p + '\\',\\'' + s + '\\')"' +
+        (known ? ' checked' : '') + (_notifMtls.length ? '' : ' disabled') + '> Enable mTLS</label>' +
+        (_notifMtls.length
+          ? '<select id="' + p + 'mtls-' + s + '" class="' + WH_INPUT + '"' + (known ? '' : ' disabled') + '>' +
+            _notifMtls.map(function(n) { return '<option value="' + escAttr(n) + '"' + (n === mt ? ' selected' : '') + '>' + escHtml(n) + '</option>'; }).join('') + '</select>'
+          : '<div class="text-[10px] text-cf-gray">No MTLS_* certificate bindings on this Worker. Add one in wrangler.toml ([[mtls_certificates]]).</div>') +
+        (mt && !known ? '<div class="text-[10px] text-red-400">Binding ' + escHtml(mt) + ' is no longer configured, so deliveries fail. Saving turns mTLS off unless you pick another certificate.</div>' : '') +
+        '</div>';
+      if (editing) {
+        html += '<div id="' + p + 'rot-wrap-' + s + '" class="hidden"><label class="block text-xs font-medium text-cf-gray mb-1">Keep previous secret valid for (hours)</label>' +
+          '<div class="flex gap-2"><input id="' + p + 'keep-' + s + '" type="number" min="0" max="168" value="24" class="' + WH_INPUT + '">' +
+          '<button type="button" onclick="rotateWebhookChannel(' + s + ',\\'' + aid + '\\')" class="px-2 text-xs font-semibold rounded border border-cf-border text-cf-orange whitespace-nowrap hover:border-cf-orange">Rotate secret / key</button></div></div>';
+      }
+      return html;
+    }
+
+    // Secret field, Access client ID and rotation controls depend on the auth mode.
+    function onWhAuthMode(p, s) {
+      var sel = document.getElementById(p + 'auth-' + s);
+      if (!sel) return;
+      var m = sel.value, signing = WH_SIGNING_MODES.indexOf(m) >= 0;
+      var f2w = document.getElementById(p + 'f2-wrap-' + s), acid = document.getElementById(p + 'acid-wrap-' + s);
+      var rot = document.getElementById(p + 'rot-wrap-' + s), lbl = document.getElementById(p + 'f2-label-' + s);
+      if (f2w) f2w.classList.toggle('hidden', m === 'standard-ed25519');
+      if (acid) acid.classList.toggle('hidden', m !== 'access-service-token');
+      if (rot) rot.classList.toggle('hidden', !signing);
+      if (lbl) lbl.textContent = m === 'access-service-token' ? 'Access client secret' : m === 'standard' ? 'Secret (whsec_…, empty = generate)'
+        : signing ? 'Secret (empty = generate)' : 'Token (optional)';
+    }
+
+    function onWhMtlsToggle(p, s) {
+      var sel = document.getElementById(p + 'mtls-' + s), on = document.getElementById(p + 'mtls-on-' + s);
+      if (sel && on) sel.disabled = !on.checked;
+    }
+
+    function whConfigFrom(p, s, url, token) {
+      var m = document.getElementById(p + 'auth-' + s).value;
+      var config = { url: url, token: token, auth_header: m };
+      if (m === 'access-service-token') config.access_client_id = (document.getElementById(p + 'acid-' + s).value || '').trim();
+      var on = document.getElementById(p + 'mtls-on-' + s), sel = document.getElementById(p + 'mtls-' + s);
+      config.mtls = on && on.checked && sel ? sel.value : '';
+      return config;
+    }
+
+    // A secret / public key generated by the server is shown once, until dismissed.
+    function showWhGenerated(accountId, d) {
+      var el = document.getElementById('notif-gen-' + accountId);
+      if (!el || !d || !(d.public_key || d.secret)) return;
+      var isKey = !!d.public_key, v = d.public_key || d.secret;
+      el.innerHTML = '<div class="border border-cf-border rounded-lg p-2 text-xs space-y-1">' +
+        '<div class="flex items-center justify-between"><span class="font-semibold" style="color:var(--text-strong)">' + (isKey ? 'Ed25519 public key for the receiver' : 'Generated signing secret') + '</span>' +
+        '<span class="cursor-pointer text-cf-gray hover:text-white" role="button" aria-label="Dismiss" onclick="document.getElementById(\\'notif-gen-' + escAttr(accountId) + '\\').innerHTML=\\'\\'">&times;</span></div>' +
+        '<div class="text-cf-gray">' + (isKey ? 'The receiver verifies the v1a signatures in webhook-signature with this key. The private key never leaves the Worker.'
+          : 'Configure this secret on the receiver. It is stored masked; use the eye button in the channel edit form to reveal it again.') + '</div>' +
+        '<div class="flex items-center gap-1"><code class="font-mono break-all">' + escHtml(v) + '</code>' + copyIcon(v) + '</div></div>';
+    }
+
+    function rotateWebhookChannel(channelId, accountId) {
+      var keepEl = document.getElementById('ch-edit-keep-' + channelId);
+      var h = Math.max(0, Math.min(168, parseInt(keepEl ? keepEl.value : '0', 10) || 0));
+      showConfirm({
+        title: 'Rotate secret / key',
+        message: 'Generate a new secret / key for this channel?' + (h ? ' The previous one stays valid for ' + h + ' h.' : ' The previous one stops working immediately.'),
+        confirmLabel: 'Rotate', danger: !h,
+        onConfirm: async function() {
+          var resp = await fetch('/api/notifications/channels/' + channelId, {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rotate: true, keep_previous_hours: h })
+          });
+          var d = await resp.json();
+          if (!d.ok) { showInlineMsg('notif-msg-' + accountId, d.error || 'Rotation failed', 'error'); return; }
+          await loadAccountNotifications(accountId);
+          showInlineMsg('notif-msg-' + accountId, 'Secret rotated.', 'success');
+          showWhGenerated(accountId, d);
+        }
+      });
+    }
+
     function renderNotifConfig(accountId, channels, events, subs) {
       var aid = escAttr(accountId);
       var html = '';
 
       // Inline status message area
       html += '<div id="notif-msg-' + aid + '" class="mb-2"></div>';
+      html += '<div id="notif-gen-' + aid + '" class="mb-2"></div>';
 
       // Notification channels header + add button
       html += '<div class="flex items-center justify-between mb-2">' +
@@ -2230,7 +2345,12 @@ export function renderDashboard(userEmail: string): string {
           var cfg = ch.config || {};
           var target = cfg.email || cfg.url || cfg.integration_key || '';
           var typeBadge = '<span class="text-[10px] px-1.5 py-0.5 rounded bg-blue-900 text-blue-300 uppercase font-semibold">' + escHtml(ch.type) + '</span>' +
-            (ch.type === 'email' ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-cf-border text-cf-gray uppercase font-semibold">' + escHtml(cfg.provider === 'cloudflare' ? 'cloudflare' : 'resend') + '</span>' : '');
+            (ch.type === 'email' ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-cf-border text-cf-gray uppercase font-semibold">' + escHtml(cfg.provider === 'cloudflare' ? 'cloudflare' : 'resend') + '</span>' : '') +
+            (ch.type === 'webhook' ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-cf-border text-cf-gray font-semibold">' + escHtml(whAuthLabel(cfg.auth_header)) + '</span>' +
+              (cfg.mtls ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-cf-border text-cf-gray font-semibold">mTLS ' + escHtml(cfg.mtls) + '</span>' : '') : '');
+          var whNotes = ch.type !== 'webhook' ? '' :
+            (cfg.previous_until ? '<div class="text-[10px] text-yellow-400">Previous secret still signed with until ' + escHtml(new Date(cfg.previous_until).toLocaleString()) + '</div>' : '') +
+            (cfg.public_key ? '<div class="flex items-center gap-1 text-[10px] text-cf-gray">Public key for the receiver: <span class="font-mono break-all">' + escHtml(cfg.public_key) + '</span>' + copyIcon(cfg.public_key) + '</div>' : '');
           html += '<div class="flex items-center gap-3 px-3 py-2 rounded-lg border border-cf-border">' +
             typeBadge +
             '<span class="text-sm font-medium" style="color:var(--text-strong)">' + escHtml(ch.name) + '</span>' +
@@ -2239,7 +2359,8 @@ export function renderDashboard(userEmail: string): string {
             '<button onclick="startEditChannel(' + ch.id + ')" class="ml-auto text-cf-orange hover:underline text-xs">Edit</button>' +
             '<button onclick="testNotifChannel(' + ch.id + ',\\'' + aid + '\\')" class="text-cf-orange hover:underline text-xs">Test</button>' +
             '<button onclick="deleteNotifChannel(' + ch.id + ',\\'' + aid + '\\')" class="text-xs text-cf-gray hover:text-red-400">Delete</button>' +
-          '</div>';
+          '</div>' +
+          (whNotes ? '<div class="px-3 space-y-0.5">' + whNotes + '</div>' : '');
           // Inline edit form (hidden by default)
           var editFields = '';
           editFields += '<div><label class="block text-xs font-medium text-cf-gray mb-1">Name</label>' +
@@ -2253,10 +2374,12 @@ export function renderDashboard(userEmail: string): string {
                 '<option value="cloudflare"' + (cfg.provider === 'cloudflare' ? ' selected' : '') + '>Cloudflare Email</option>' +
               '</select></div>';
           } else if (ch.type === 'webhook') {
-            editFields += '<div><label class="block text-xs font-medium text-cf-gray mb-1">Webhook URL</label>' +
+            editFields += '<div><label class="block text-xs font-medium text-cf-gray mb-1">Webhook URL (https)</label>' +
               '<input id="ch-edit-f1-' + ch.id + '" type="text" value="' + escAttr(cfg.url || '') + '" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="https://…"></div>';
-            editFields += '<div><label class="block text-xs font-medium text-cf-gray mb-1">Token (optional)</label>' +
-              '<div class="secret-wrap"><input id="ch-edit-f2-' + ch.id + '" type="password" value="' + escAttr(cfg.token || '') + '" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="Bearer token">' + secretEyeHtml('data-reveal-url="/api/notifications/channels/' + ch.id + '/reveal"') + '</div></div>';
+            editFields += whAuthSelectHtml('ch-edit-', ch.id, cfg.auth_header);
+            editFields += '<div id="ch-edit-f2-wrap-' + ch.id + '"><label id="ch-edit-f2-label-' + ch.id + '" class="block text-xs font-medium text-cf-gray mb-1">Token (optional)</label>' +
+              '<div class="secret-wrap"><input id="ch-edit-f2-' + ch.id + '" type="password" value="' + escAttr(cfg.token || '') + '" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="Secret / token">' + secretEyeHtml('data-reveal-url="/api/notifications/channels/' + ch.id + '/reveal"') + '</div></div>';
+            editFields += whExtraFieldsHtml('ch-edit-', ch.id, cfg, aid, true);
           } else {
             editFields += '<div><label class="block text-xs font-medium text-cf-gray mb-1">Integration key</label>' +
               '<div class="secret-wrap"><input id="ch-edit-f1-' + ch.id + '" type="password" value="' + escAttr(cfg.integration_key || '') + '" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="PagerDuty integration key">' + secretEyeHtml('data-reveal-url="/api/notifications/channels/' + ch.id + '/reveal"') + '</div></div>';
@@ -2282,7 +2405,11 @@ export function renderDashboard(userEmail: string): string {
       html += '<div><label class="block text-xs font-medium text-cf-gray mb-1">Name</label><input id="notif-name-' + aid + '" type="text" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="Label"></div>';
       html += '<div id="notif-f1-wrap-' + aid + '"><label class="block text-xs font-medium text-cf-gray mb-1" id="notif-f1-label-' + aid + '">Email address</label><input id="notif-f1-' + aid + '" type="text" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="alerts@example.com"></div>';
       html += '</div>';
-      html += '<div id="notif-f2-wrap-' + aid + '" class="hidden"><label class="block text-xs font-medium text-cf-gray mb-1">Token (optional)</label><div class="secret-wrap"><input id="notif-f2-' + aid + '" type="password" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="Bearer token">' + secretEyeHtml('') + '</div></div>';
+      html += '<div id="notif-wh-wrap-' + aid + '" class="hidden grid grid-cols-1 md:grid-cols-3 gap-2">' +
+        whAuthSelectHtml('notif-', aid, 'authorization') +
+        '<div id="notif-f2-wrap-' + aid + '"><label id="notif-f2-label-' + aid + '" class="block text-xs font-medium text-cf-gray mb-1">Token (optional)</label><div class="secret-wrap"><input id="notif-f2-' + aid + '" type="password" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white" placeholder="Secret / token">' + secretEyeHtml('') + '</div></div>' +
+        whExtraFieldsHtml('notif-', aid, {}, aid, false) +
+      '</div>';
       html += '<div id="notif-prov-wrap-' + aid + '"><label class="block text-xs font-medium text-cf-gray mb-1">Send via</label>' +
         '<select id="notif-prov-' + aid + '" class="w-full px-2.5 py-1.5 rounded-lg border border-cf-border bg-cf-dark text-sm text-white">' +
           '<option value="resend">Resend (RESEND_API_KEY)</option>' +
@@ -2334,12 +2461,13 @@ export function renderDashboard(userEmail: string): string {
       var t = document.getElementById('notif-type-' + accountId).value;
       var f1label = document.getElementById('notif-f1-label-' + accountId);
       var f1 = document.getElementById('notif-f1-' + accountId);
-      var f2wrap = document.getElementById('notif-f2-wrap-' + accountId);
+      var whWrap = document.getElementById('notif-wh-wrap-' + accountId);
       var provWrap = document.getElementById('notif-prov-wrap-' + accountId);
       if (provWrap) provWrap.classList.toggle('hidden', t !== 'email');
-      if (t === 'email') { f1label.textContent = 'Email address'; f1.placeholder = 'alerts@example.com'; f2wrap.classList.add('hidden'); }
-      else if (t === 'webhook') { f1label.textContent = 'Webhook URL'; f1.placeholder = 'https://…'; f2wrap.classList.remove('hidden'); }
-      else { f1label.textContent = 'Integration key'; f1.placeholder = 'PagerDuty integration key'; f2wrap.classList.add('hidden'); }
+      whWrap.classList.toggle('hidden', t !== 'webhook');
+      if (t === 'email') { f1label.textContent = 'Email address'; f1.placeholder = 'alerts@example.com'; }
+      else if (t === 'webhook') { f1label.textContent = 'Webhook URL (https)'; f1.placeholder = 'https://…'; onWhAuthMode('notif-', accountId); }
+      else { f1label.textContent = 'Integration key'; f1.placeholder = 'PagerDuty integration key'; }
     }
 
     async function addNotifChannel(accountId) {
@@ -2353,18 +2481,19 @@ export function renderDashboard(userEmail: string): string {
         var provSel = document.getElementById('notif-prov-' + accountId);
         config.provider = provSel ? provSel.value : 'resend';
       }
-      else if (type === 'webhook') { config.url = f1; if (f2) config.token = f2; }
+      else if (type === 'webhook') config = whConfigFrom('notif-', accountId, f1, f2);
       else config.integration_key = f1;
       if (!f1) { showInlineMsg('notif-msg-' + accountId, 'Enter the channel target.', 'error'); return; }
       var resp = await fetch('/api/notifications/channels', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ account_id: accountId, type: type, name: name, config: config })
       });
+      var d = await resp.json();
       if (resp.ok) {
         await loadAccountNotifications(accountId);
         showInlineMsg('notif-msg-' + accountId, 'Channel added.', 'success');
+        showWhGenerated(accountId, d);
       } else {
-        var d = await resp.json();
         showInlineMsg('notif-msg-' + accountId, d.error || 'Failed to add channel', 'error');
       }
     }
@@ -2387,6 +2516,7 @@ export function renderDashboard(userEmail: string): string {
     function startEditChannel(channelId) {
       var form = document.getElementById('ch-edit-' + channelId);
       if (form) form.classList.remove('hidden');
+      onWhAuthMode('ch-edit-', channelId);
     }
 
     function cancelEditChannel(channelId) {
@@ -2404,21 +2534,25 @@ export function renderDashboard(userEmail: string): string {
         config.provider = provEl ? provEl.value : 'resend';
       }
       else if (channelType === 'webhook') {
-        config.url = f1;
+        // A masked token (••••) keeps the stored secret; an empty one clears it (signing modes generate a new one).
         var f2El = document.getElementById('ch-edit-f2-' + channelId);
-        if (f2El && f2El.value.trim()) config.token = f2El.value.trim();
+        config = whConfigFrom('ch-edit-', channelId, f1, f2El ? f2El.value.trim() : '');
       } else { config.integration_key = f1; }
       if (!f1) { showInlineMsg('notif-msg-' + accountId, 'Enter the channel target.', 'error'); return; }
+      var body = { name: name, config: config };
+      var keepEl = document.getElementById('ch-edit-keep-' + channelId);
+      if (keepEl) body.keep_previous_hours = Math.max(0, Math.min(168, parseInt(keepEl.value, 10) || 0));
       try {
         var resp = await fetch('/api/notifications/channels/' + channelId, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: name, config: config })
+          body: JSON.stringify(body)
         });
         var d = await resp.json();
         if (d.ok) {
           await loadAccountNotifications(accountId);
           showInlineMsg('notif-msg-' + accountId, 'Channel updated.', 'success');
+          showWhGenerated(accountId, d);
         } else {
           showInlineMsg('notif-msg-' + accountId, d.error || 'Failed to update channel', 'error');
         }

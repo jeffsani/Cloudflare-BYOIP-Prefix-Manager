@@ -12,6 +12,8 @@ export interface Env {
   // whose provider is "cloudflare". ALERT_FROM_EMAIL must be an approved
   // sender on an Email Sending domain for this account.
   SEND_EMAIL?: SendEmail;
+  // mTLS client certificates for webhook channels: [[mtls_certificates]] bindings named MTLS_<NAME>
+  // (Fetchers). They are discovered at runtime by mtlsBindings() in notify.ts, not typed here.
 
   // ─── Workers platform: cache + coordination (all optional / fail-open) ───
   // Workers KV namespace used as a read-through cache for slow, read-heavy
@@ -131,14 +133,34 @@ export interface PrefixState {
 
 export type ChannelType = 'email' | 'pagerduty' | 'webhook';
 
+export type WebhookAuthHeader =
+  'cf-webhook-auth' | 'authorization' | 'signature' | 'standard' | 'standard-ed25519' | 'access-service-token';
+export const WEBHOOK_AUTH_HEADERS: WebhookAuthHeader[] =
+  ['cf-webhook-auth', 'authorization', 'signature', 'standard', 'standard-ed25519', 'access-service-token'];
+/** Channels saved before auth modes existed have no auth_header and keep sending Authorization: Bearer. */
+export const DEFAULT_AUTH_HEADER: WebhookAuthHeader = 'authorization';
+
 export interface NotificationChannel {
   id: number;
   user_email: string;
   account_id: string;
   type: ChannelType;
   name: string;
-  /** {url, token} for webhook, {integration_key} for pagerduty, {email, provider} for email. */
-  config: { url?: string; token?: string; integration_key?: string; email?: string; provider?: string };
+  /**
+   * webhook: {url, token, auth_header?, mtls?, access_client_id?, public_key?, previous_token?, previous_until?}
+   *   auth_header: 'authorization' (default, Bearer) | 'cf-webhook-auth' | 'signature' (prefix-mgr-signature HMAC) |
+   *   'standard' (Standard Webhooks HMAC, whsec_) | 'standard-ed25519' (Standard Webhooks v1a, token = whsk_ private
+   *   key, public_key = whpk_) | 'access-service-token' (CF-Access-Client-Id/Secret, token = client secret).
+   *   previous_token/previous_until: the replaced signing secret, still signed with until previous_until (rotation).
+   *   mtls: MTLS_* binding name
+   * pagerduty: {integration_key}
+   * email: {email, provider}
+   */
+  config: {
+    url?: string; token?: string; auth_header?: WebhookAuthHeader; mtls?: string;
+    access_client_id?: string; public_key?: string; previous_token?: string; previous_until?: string;
+    integration_key?: string; email?: string; provider?: string;
+  };
   enabled: boolean;
   created_at?: string;
 }
@@ -181,6 +203,8 @@ export interface NotificationPayload {
   title: string;
   details: string;
   timestamp: string;
+  /** Stable per channel delivery (same across retries); sent as prefix-mgr-id / webhook-id, not in the body. */
+  delivery_id?: string;
 }
 
 /** Body of a Cloudflare Queue message — kept tiny (just the log row id). */

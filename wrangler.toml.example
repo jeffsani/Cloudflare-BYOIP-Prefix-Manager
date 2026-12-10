@@ -39,6 +39,14 @@ database_id = "YOUR_D1_DATABASE_ID"
 [[send_email]]
 name = "SEND_EMAIL"
 
+# ─── mTLS client certificates for webhook channels (optional) ───
+# Upload: npx wrangler mtls-certificate upload --cert cert.pem --key key.pem --name soc-client
+# Binding names must start with MTLS_; webhook channels can then pick them under "Enable mTLS".
+# Not usable towards receivers that are proxied zones on Cloudflare (HTTP 520).
+# [[mtls_certificates]]
+# binding = "MTLS_SOC"
+# certificate_id = "YOUR_CERTIFICATE_ID"
+
 # Workers KV — read-through cache for slow, read-heavy external/Cloudflare
 # lookups (RDAP, RPKI, IRR, RIPEstat visibility, looking-glass routes, and
 # per-account zones/services/entitlements). Create it, then paste the id:

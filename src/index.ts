@@ -26,6 +26,7 @@ import {
   listChannels, createChannel, updateChannel, deleteChannel, testChannel, revealChannelSecret,
   getSubscriptions, updateSubscription, listLog, retryLog,
 } from './endpoints/notifications';
+import { mtlsBindings } from './notify';
 import { handleQueueBatch } from './queue';
 import { pollAdvertisementChanges } from './poller';
 import { ensureAccountPollers } from './poller-bootstrap';
@@ -219,7 +220,7 @@ app.get('/api/notifications/channels', async (c) => {
   const email = c.get('userEmail');
   const accountId = c.req.query('account_id') || '';
   if (!accountId) return c.json({ error: 'account_id is required' }, 400);
-  return c.json({ channels: await listChannels(c.env, email, accountId) });
+  return c.json({ channels: await listChannels(c.env, email, accountId), mtls_certificates: mtlsBindings(c.env) });
 });
 app.post('/api/notifications/channels', async (c) => {
   const email = c.get('userEmail');
