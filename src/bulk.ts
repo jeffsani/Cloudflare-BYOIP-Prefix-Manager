@@ -1,5 +1,6 @@
 import type { Env } from './types';
 import { listPrefixes, listBgpPrefixes, toggleBgpAdvertisement, withApiGate } from './api';
+import { recordAdvertiseIntent } from './bgp-history';
 
 export interface BulkToggleResultItem {
   prefix_id: string;
@@ -73,6 +74,7 @@ export async function performBulkToggle(env: Env, args: BulkToggleArgs): Promise
             const toggleData = await toggleBgpAdvertisement(accountId, prefixId, bp.id, advertised, token);
             if (toggleData.success) {
               result.toggled++;
+              if (bp.cidr) await recordAdvertiseIntent(env.DB, accountId, bp.cidr, advertised);
             } else {
               result.errors.push(`${bp.cidr}: ${toggleData.errors?.[0]?.message || 'Toggle failed'}`);
             }

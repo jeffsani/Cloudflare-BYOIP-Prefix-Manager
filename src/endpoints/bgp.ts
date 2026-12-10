@@ -249,6 +249,7 @@ export class ToggleBgpAdvertisement extends OpenAPIRoute {
       const toggleAction = body.advertised ? 'advertise' : 'withdraw';
       const toggleDetails = `BGP prefix ${toggleCidr} in account ${acct.account_id}`;
       await logActivity(c.env.DB, email, acct.account_id, toggleAction, toggleDetails);
+      if (result.result?.cidr) await recordAdvertiseIntent(c.env.DB, acct.account_id, result.result.cidr, body.advertised);
       await enqueueNotification(c.env, {
         user_email: email, account_id: acct.account_id, event_type: toggleAction,
         title: toggleCidr, details: toggleDetails,
