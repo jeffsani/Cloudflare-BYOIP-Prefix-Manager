@@ -37,6 +37,7 @@ A Cloudflare Workers dashboard for viewing, managing, and monitoring BYOIP (Brin
 - **BGP Route Visualization** — Click the search icon on any prefix or sub-prefix to open the looking glass modal
 - **AS-Path Graph** — SVG-rendered graph showing BGP routing paths from origin to collectors, with RPKI validation coloring and ASN metadata (org name, country flag)
 - **Route Table** — Tabular view of raw BGP routes including collector, AS path, next hop, and peer ASN
+- **History tab** — BGP visibility over time for the prefix, with a step chart of all visible paths, an overlay of paths via a chosen transit ASN, and vertical markers for withdrawals / announcements / alerts. See [BGP history tracker](#bgp-history-tracker).
 
 ![Looking Glass — AS-Path Graph](src/looking-glass.png)
 
@@ -346,7 +347,12 @@ npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-account-aggregatio
 npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-radar-debounce.sql
 npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-prefix-advertise-cap.sql
 npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-service-binding-watch.sql
+npx wrangler d1 execute prefix-mgr-db --remote --file=migrate-bgp-history.sql
 ```
+
+The bgp-history migration adds the `prefix_bgp_history` table and the `prop_alert_state` /
+`last_withdraw_intent_at` columns on `prefix_radar_state` (see [BGP history tracker](#bgp-history-tracker)).
+If it is missed, the Worker creates/alters these itself on first use (once per isolate).
 
 Webhook channels are https only since the webhook security update: existing `http://` channels fail delivery with `Webhook URL must use https; edit the channel to fix it` until their URL is changed, and redirects are no longer followed. Existing channels keep sending their token as `Authorization: Bearer`. No migration is needed.
 
@@ -568,6 +574,47 @@ refreshed roughly every 15 minutes to conserve API budget.
 > **Rate limits:** all Cloudflare Client API calls (including Radar) share a **global 1,200 req / 5 min
 > per-user limit**. The per-account rate-limit field lets the poller size its work to stay within your
 > (possibly raised) limit while leaving headroom for interactive use.
+
+## BGP history tracker
+
+The Looking Glass **History** tab shows how a prefix propagated over time, in the style of RIPE
+BGPlay. It has two data sources:
+
+| Source | How | Strengths | Limits |
+|--------|-----|-----------|--------|
+| **RIS replay (BGPlay)** (default) | On demand, `GET /api/bgp-history/replay` fetches RIPEstat BGPlay (RIS initial state plus every announce/withdraw) and replays it per peer | Second-level precision; any past window (RIPEstat indexes data from Jan 2024); nothing stored | Max 7-day window per request; large windows can be slow; RIPE RIS peers only |
+| **Radar samples (stored)** | The poller already calls Radar `/bgp/routes/realtime` for each monitored CIDR. It now also stores a richer snapshot from that same response in `prefix_bgp_history`. `GET /api/bgp-history/samples` reads them | No extra API budget; covers your own prefixes continuously; feeds alerting | Resolution = poll cadence (coarser when many CIDRs are sliced across ticks); no data from before rollout |
+
+Radar and RIS have different peer sets, so absolute counts are not comparable across sources.
+
+**Chart.** For each time bucket the replay shows the total visible paths and the number of paths via
+each of the top transit ASNs. Transits are ranked by how much their path count grew during the window,
+so a transit that suddenly carries most paths (for example, stale routes held by one carrier after a
+withdrawal) is selected by default. Markers come from local records: tool advertise/withdraw
+(single and bulk), Radar `external_*` events, propagation alerts, and Cloudflare webhook events.
+Dotted grey markers are bursts inferred from the BGP updates themselves, plus the moment the last RIS
+peer withdrew; they are approximate. Replays are cached in KV: 24h for fully past windows, 5 min for
+windows ending now.
+
+**Storage.** Samples are written when something changes (announced state, origin, dominant transit,
+transit set with ≥20% share, or visibility ±5pp), plus an hourly heartbeat. That is roughly 24–100
+rows per CIDR per day. They are purged with the account's activity retention (default 180 days)
+and deleted with the account.
+
+### Propagation alerts
+
+Three subscribable events, evaluated by the poller from the same Radar response. Each must hold for
+3 consecutive polls, fires once, and re-arms only after it clears. All three are suppressed within
+10 minutes of a tool-driven advertise/withdraw.
+
+- `propagation_low_visibility`: the prefix is announced but fewer than 50% of Radar peers see it.
+- `propagation_unexpected_transit`: one transit ASN carries ≥60% of visible paths, but its share never
+  exceeded 20% in the prior 7 days of stored samples. Needs ≥24h of history before it can fire.
+- `propagation_stale_routes`: the prefix was withdrawn (via this tool, or a control-plane
+  `advertised` flip from true to false), yet exact-prefix routes are still visible 15+ minutes later.
+  The alert names the carrying ASN.
+
+Thresholds are constants in `src/bgp-history.ts`.
 
 ## Advertised-prefix cap tracking
 
@@ -797,6 +844,7 @@ prefix-mgr/
 ├── migrate-account-aggregation.sql — Migration for aggregate preferences and account-scoped activity
 ├── migrate-radar-debounce.sql  — Migration adding poller debounce columns to prefix_radar_state
 ├── migrate-service-binding-watch.sql — Migration adding service binding provisioning-watch tables
+├── migrate-bgp-history.sql     — Migration adding Radar BGP history samples + propagation-alert state
 └── src/
     ├── index.ts                — Hono app, chanfana OpenAPI setup, route registration
     ├── helpers.ts              — Shared helpers (getToken, logActivity, resolveAccount)
@@ -807,6 +855,7 @@ prefix-mgr/
     ├── types.ts                — TypeScript interfaces
     ├── api.ts                  — Cloudflare API helpers
     ├── binding-watch.ts        — Service binding provisioning → active watch (binding_active / binding_stalled)
+    ├── bgp-history.ts          — BGPlay replay, Radar history samples, propagation alerts, history annotations
     ├── notify.ts / queue.ts    — Channel delivery (email, PagerDuty, webhook incl. mTLS); queue producer/consumer
     ├── webhook-signing.ts      — Outbound webhook signatures (prefix-mgr, Standard Webhooks HMAC/Ed25519), secret generation, rotation
     ├── schemas/                — Zod schemas for request/response validation & OpenAPI generation
@@ -826,7 +875,8 @@ prefix-mgr/
         ├── rir.ts              — RIR credentials & operations endpoints
         ├── public.ts           — Read-only prefix-state Query API (machine clients)
         ├── integrations.ts     — API key & webhook secret management (CF Access)
-        └── lookups.ts          — Looking glass, RDAP, RPKI, visibility, activity endpoints
+        ├── lookups.ts          — Looking glass, RDAP, RPKI, visibility, activity endpoints
+        └── bgp-history.ts      — BGP history replay (BGPlay) and stored Radar samples endpoints
 ```
 
 ## Database Schema
@@ -853,6 +903,9 @@ One row per notification delivery attempt; tracks status (queued/sent/retrying/f
 Consolidated per-CIDR state and a cache of the CIDR set to poll per account. `prefix_radar_state` holds the Radar-observed global BGP state (authoritative `announced` flag) augmented with the control-plane `cf_advertised` flag and inbound-webhook provenance (`source`, `last_webhook_at`, `last_webhook_event`).
 
 The poller debounces its `announced` signal to avoid flapping on transient Radar realtime jitter. For each CIDR it queries Cloudflare Radar's real-time BGP routes, filters the returned routes/origins to the **exact** queried prefix (so an aggregate and its more-specifics don't contaminate each other), and treats the prefix as announced only when peer visibility clears a minimum threshold (`MIN_VISIBILITY`). A change from the committed state must then persist for `CONFIRM_POLLS` consecutive polls — tracked in the `pending_announced` / `pending_count` / `pending_since` columns — before it is committed and an `external_advertise` / `external_withdraw` event is emitted. This means a genuine change is reported after up to `CONFIRM_POLLS` polls (and, when many CIDRs are sliced across ticks, proportionally longer); both thresholds are constants in `src/poller.ts`.
+
+### `prefix_bgp_history`
+Radar realtime snapshots per monitored CIDR (visibility, peer and route counts, collectors, top-20 transit ASN path counts, dominant transit). Written on change plus an hourly heartbeat, and purged with the account's activity retention. `prefix_radar_state.prop_alert_state` and `last_withdraw_intent_at` hold the propagation-alert debounce state and the stale-route clock.
 
 ### `service_binding_state` / `binding_sweep_state`
 Last observed provisioning state of every service binding per user + account (`first_seen_at`, `became_active_at`, `stalled_notified`), and when each account's bindings were last swept. Drives the `binding_active` / `binding_stalled` notifications.
@@ -906,7 +959,7 @@ The API is organized into the following groups (see the Scalar API Reference for
 | **Address Maps** | 11 | List/create/manage BYOIP address maps, IPs, and zone domains |
 | **RIR Credentials** | 5 | Manage ARIN/RIPE credentials for automated IRR |
 | **RIR Operations** | 3 | Create/update route objects and aut-num at ARIN/RIPE |
-| **Lookups** | 4 | BGP looking glass, RDAP, RPKI, RIPEstat visibility |
+| **Lookups** | 6 | BGP looking glass, RDAP, RPKI, RIPEstat visibility, BGP history replay + stored samples |
 | **Activity** | 1 | Activity log (last 50 entries) |
 
 Additional plain routes (not in OpenAPI spec):

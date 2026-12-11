@@ -51,6 +51,8 @@ export const cacheKeys = {
   rpki: (prefix: string) => `rpki:${prefix}`,
   visibility: (prefix: string) => `vis:${prefix}`,
   lookingGlass: (prefix: string) => `lg:${prefix}`,
+  bgplay: (prefix: string, startMs: number, endMs: number, via?: number) =>
+    `bgplay:${prefix}:${startMs}:${endMs}:${via ?? ''}`,
   irrExplorer: (prefix: string) => `irrx:${prefix}`,
   irrRecords: (prefix: string) => `irr:${prefix}`,
   zones: (accountId: string) => `zones:${accountId}`,
@@ -65,6 +67,8 @@ export const cacheTtl = {
   rpki: 60 * 60, // ROAs change infrequently
   visibility: 15 * 60, // propagation shifts slowly
   lookingGlass: 5 * 60, // near-realtime; keep short
+  bgplayLive: 5 * 60, // replay window that touches "now" keeps growing
+  bgplayPast: 24 * 60 * 60, // fully historical replay windows are immutable
   irr: 60 * 60, // IRR objects change infrequently
   zones: 10 * 60, // per-account metadata
   services: 60 * 60,

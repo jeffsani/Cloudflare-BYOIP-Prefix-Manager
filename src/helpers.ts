@@ -139,6 +139,12 @@ export async function purgeAccountLogs(
     "DELETE FROM webhook_events WHERE account_id = ? AND created_at < datetime('now', ?)",
     [accountId, modifier],
   );
+  // Radar BGP history samples (account-scoped) follow the same retention window.
+  removed += await safeDelete(
+    db,
+    "DELETE FROM prefix_bgp_history WHERE account_id = ? AND observed_at < datetime('now', ?)",
+    [accountId, modifier],
+  );
   return removed;
 }
 

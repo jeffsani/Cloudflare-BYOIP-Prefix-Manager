@@ -185,6 +185,18 @@ export function renderDashboard(userEmail: string): string {
     .lg-chip-tip { position: relative; }
     .lg-chip-tip .lg-chip-tiptext { display: none; position: absolute; z-index: 60; bottom: calc(100% + 4px); left: 50%; transform: translateX(-50%); padding: 4px 8px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); box-shadow: 0 2px 8px rgba(0,0,0,0.3); font-size: 10px; white-space: nowrap; color: var(--text-primary); pointer-events: none; user-select: none; -webkit-user-select: none; }
     .lg-chip-tip:hover .lg-chip-tiptext { display: block; }
+    .lh-chart-wrap { position: relative; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 8px 8px 4px; }
+    .lh-chart-svg { display: block; width: 100%; height: auto; }
+    .lh-grid { stroke: var(--border); stroke-width: 1; }
+    .lh-axis { fill: var(--muted); font-size: 11px; }
+    .lh-legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--text-primary); margin: 4px 0 8px; }
+    .lh-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .lh-swatch { display: inline-block; width: 22px; height: 0; border-top: 3px solid; }
+    .lh-swatch-dash { border-top-style: dashed; border-top-width: 2px; }
+    .lh-readout { position: absolute; top: 10px; right: 14px; padding: 4px 8px; border-radius: 6px; font-size: 11px; background: var(--surface); border: 1px solid var(--border); color: var(--text-primary); pointer-events: none; white-space: nowrap; }
+    .lh-summary { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.6; }
+    .lh-filter-bar input[type="datetime-local"] { padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--input-bg); color: var(--text-primary); font-size: 12px; outline: none; }
+    .lh-marker-hit { stroke: transparent; stroke-width: 10; cursor: help; }
     .al-badge { display: inline-flex; padding: 2px 8px; border-radius: 6px; font-size: 0.65rem; font-weight: 600; white-space: nowrap; }
     .al-badge-green { background: rgba(34,197,94,0.15); color: #22c55e; border: 1px solid rgba(34,197,94,0.3); }
     .al-badge-red { background: rgba(239,68,68,0.15); color: #ef4444; border: 1px solid rgba(239,68,68,0.3); }
@@ -748,9 +760,15 @@ export function renderDashboard(userEmail: string): string {
   <div id="lg-modal" class="hidden modal-overlay" onclick="if(event.target===this)closeLgModal()">
     <div class="modal-content" style="max-width:95vw;width:1400px;max-height:95vh;display:flex;flex-direction:column;">
       <div class="flex items-center justify-between p-4 border-b border-cf-border flex-shrink-0">
-        <div>
-          <h3 class="text-sm font-semibold" style="color:var(--text-strong)">Looking Glass</h3>
-          <p id="lg-prefix-label" class="text-xs text-cf-gray mt-0.5 font-mono"></p>
+        <div class="flex items-center gap-4">
+          <div>
+            <h3 class="text-sm font-semibold" style="color:var(--text-strong)">Looking Glass</h3>
+            <p id="lg-prefix-label" class="text-xs text-cf-gray mt-0.5 font-mono"></p>
+          </div>
+          <div class="lg-path-toggle">
+            <button id="lg-tab-paths" class="active" onclick="lgSwitchTab('paths')">Paths</button>
+            <button id="lg-tab-history" onclick="lgSwitchTab('history')">History</button>
+          </div>
         </div>
         <button onclick="closeLgModal()" class="text-cf-gray hover:text-cf-orange p-1">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
@@ -762,6 +780,7 @@ export function renderDashboard(userEmail: string): string {
           <span class="ml-2 text-xs text-cf-gray">Loading BGP routes...</span>
         </div>
       </div>
+      <div id="lg-history" class="hidden p-4 overflow-y-auto flex-1"></div>
     </div>
   </div>
 
@@ -8991,6 +9010,8 @@ export function renderDashboard(userEmail: string): string {
       lgState.expandedCollectors = {};
       lgState.ripestatVisibility = null;
       lgStopRefresh();
+      lhReset(prefix, accountId);
+      lgSwitchTab('paths');
 
       try {
         // Fetch Radar routes and RIPEstat visibility in parallel
@@ -9068,6 +9089,359 @@ export function renderDashboard(userEmail: string): string {
       document.getElementById('lg-modal').classList.add('hidden');
       lgState.result = null;
       lgState.ripestatVisibility = null;
+      lhState.data = null;
+      lhState.seq++;
+    }
+
+    // ─── Looking Glass: History tab ───────────────────────────────
+    // Two sources: "replay" = RIPE RIS per-peer replay via RIPEstat BGPlay
+    // (/api/bgp-history/replay), "samples" = Radar snapshots stored by the
+    // poller (/api/bgp-history/samples). Both render the same SVG step chart.
+    var LH_PRESETS = { '1h': 3600000, '6h': 21600000, '24h': 86400000, '7d': 604800000 };
+    var LH_COLORS = { total: '#3b5ba9', totalFill: 'rgba(59,91,169,0.12)', via: '#c0743a', viaFill: 'rgba(192,116,58,0.35)',
+      withdraw: '#b0415f', advertise: '#2f855a', alert: '#eab308', derived: '#8B949E' };
+    // via: undefined = auto-pick a default transit, null = user chose "(none)".
+    var lhState = { prefix: '', accountId: '', source: 'replay', preset: '24h', start: '', end: '', via: undefined,
+      showDerived: true, data: null, error: '', loading: false, seq: 0, chart: null };
+
+    function lhReset(prefix, accountId) {
+      lhState.prefix = prefix;
+      lhState.accountId = accountId;
+      lhState.source = 'replay';
+      lhState.preset = '24h';
+      lhState.start = '';
+      lhState.end = '';
+      lhState.via = undefined;
+      lhState.data = null;
+      lhState.error = '';
+      lhState.loading = false;
+      lhState.chart = null;
+      lhState.seq++;
+    }
+
+    function lgSwitchTab(tab) {
+      var isHistory = tab === 'history';
+      document.getElementById('lg-tab-paths').classList.toggle('active', !isHistory);
+      document.getElementById('lg-tab-history').classList.toggle('active', isHistory);
+      document.getElementById('lg-content').classList.toggle('hidden', isHistory);
+      document.getElementById('lg-history').classList.toggle('hidden', !isHistory);
+      if (isHistory) {
+        lgStopRefresh();
+        if (!lhState.data && !lhState.loading) lhLoad(); else lhRender();
+      }
+    }
+
+    function lhWindow() {
+      if (lhState.preset === 'custom' && lhState.start && lhState.end) {
+        return { start: lhState.start + ':00Z', end: lhState.end + ':00Z' };
+      }
+      var end = Date.now();
+      return { start: new Date(end - (LH_PRESETS[lhState.preset] || LH_PRESETS['24h'])).toISOString(), end: '' };
+    }
+
+    function lhSetSource(src) { lhState.source = src; lhState.via = undefined; lhLoad(); }
+    function lhSetPreset(p) { lhState.preset = p; lhLoad(); }
+    function lhSetVia(v) { lhState.via = v ? Number(v) : null; lhRender(); }
+    function lhToggleDerived(on) { lhState.showDerived = on; lhRender(); }
+    function lhApplyCustom() {
+      var s = document.getElementById('lh-start').value;
+      var e = document.getElementById('lh-end').value;
+      if (!s || !e) return;
+      lhState.preset = 'custom';
+      lhState.start = s;
+      lhState.end = e;
+      lhLoad();
+    }
+
+    async function lhLoad() {
+      var seq = ++lhState.seq;
+      lhState.loading = true;
+      lhState.error = '';
+      lhState.data = null;
+      lhRender();
+      var w = lhWindow();
+      var qs = 'prefix=' + encodeURIComponent(lhState.prefix) + '&start=' + encodeURIComponent(w.start) +
+        (w.end ? '&end=' + encodeURIComponent(w.end) : '') +
+        (lhState.accountId ? '&account_id=' + encodeURIComponent(lhState.accountId) : '');
+      var url = (lhState.source === 'replay' ? '/api/bgp-history/replay?' : '/api/bgp-history/samples?') + qs;
+      try {
+        var resp = await fetch(url);
+        var data = await resp.json();
+        if (seq !== lhState.seq) return;
+        if (data.error || !data.result) lhState.error = data.error || 'No data returned';
+        else lhState.data = data.result;
+      } catch (e) {
+        if (seq !== lhState.seq) return;
+        lhState.error = String(e);
+      }
+      lhState.loading = false;
+      lhRender();
+    }
+
+    // Normalize either source into { t[], total[], via[]|null, totals label, transits[] }.
+    function lhSeries() {
+      var d = lhState.data;
+      if (!d) return null;
+      var startMs = new Date(d.start).getTime();
+      var endMs = new Date(d.end).getTime();
+      if (lhState.source === 'replay') {
+        var transits = (d.top_transits || []).map(function(t) { return { asn: t.asn, name: t.name, peak: t.peak, start: t.start }; });
+        if (lhState.via === undefined) lhState.via = d.default_via;
+        var viaSeries = lhState.via != null ? d.via[String(lhState.via)] || null : null;
+        return {
+          startMs: startMs, endMs: endMs,
+          t: d.timestamps.map(function(ts) { return new Date(ts).getTime(); }),
+          total: d.visible, via: viaSeries, transits: transits,
+          totalLabel: 'All visible paths (RIPE RIS)', unit: 'paths',
+          markers: (d.markers || []).concat(d.derived_markers || []),
+          peersTotal: d.peers_total, eventCount: d.event_count
+        };
+      }
+      var samples = d.samples || [];
+      var peaks = {};
+      samples.forEach(function(s) {
+        Object.keys(s.transit_counts || {}).forEach(function(asn) {
+          peaks[asn] = Math.max(peaks[asn] || 0, s.transit_counts[asn]);
+        });
+      });
+      var sTransits = Object.keys(peaks).map(function(asn) { return { asn: Number(asn), name: '', peak: peaks[asn], start: 0 }; })
+        .sort(function(a, b) { return b.peak - a.peak; }).slice(0, 12);
+      if (lhState.via === undefined && sTransits.length) {
+        // Default to the busiest transit that is not on every path (where paths diverge).
+        var divergent = samples.length ? samples[samples.length - 1].dominant_transit_asn : null;
+        lhState.via = divergent != null ? divergent : sTransits[0].asn;
+      }
+      var t = samples.map(function(s) { return new Date(s.t).getTime(); });
+      if (t.length) { t.push(endMs); }
+      var total = samples.map(function(s) { return s.route_count; });
+      if (total.length) total.push(total[total.length - 1]);
+      var via = lhState.via != null ? samples.map(function(s) { return (s.transit_counts || {})[String(lhState.via)] || 0; }) : null;
+      if (via && via.length) via.push(via[via.length - 1]);
+      return {
+        startMs: startMs, endMs: endMs, t: t, total: total, via: via, transits: sTransits,
+        totalLabel: 'Radar routes seen (exact prefix)', unit: 'routes', markers: d.markers || [],
+        samples: samples
+      };
+    }
+
+    function lhFmtTime(ms, withDate) {
+      var iso = new Date(ms).toISOString();
+      return withDate ? iso.slice(5, 10) + ' ' + iso.slice(11, 16) : iso.slice(11, 16);
+    }
+
+    function lhStepPath(xs, ys, x, y) {
+      var p = '';
+      for (var i = 0; i < xs.length; i++) {
+        var px = x(xs[i]).toFixed(1);
+        var py = y(ys[i]).toFixed(1);
+        if (i === 0) p += 'M' + px + ',' + py;
+        else p += 'H' + px + 'V' + py;
+      }
+      return p;
+    }
+
+    function lhMarkerStyle(m) {
+      if (m.source === 'derived') return { color: LH_COLORS.derived, dash: '2 3', width: 1, opacity: 0.8 };
+      if (m.kind === 'withdraw') return { color: LH_COLORS.withdraw, dash: '5 4', width: 1.5, opacity: 1 };
+      if (m.kind === 'advertise') return { color: LH_COLORS.advertise, dash: '', width: 1.5, opacity: 1 };
+      return { color: LH_COLORS.alert, dash: '1 3', width: 2, opacity: 1 };
+    }
+
+    function lhRenderChart(s) {
+      var W = 1000, H = 280, L = 48, R = 14, T = 14, B = 30;
+      var span = Math.max(1, s.endMs - s.startMs);
+      var yMax = 1;
+      s.total.forEach(function(v) { if (v > yMax) yMax = v; });
+      if (s.via) s.via.forEach(function(v) { if (v > yMax) yMax = v; });
+      var step = Math.pow(10, Math.floor(Math.log10(yMax)));
+      if (yMax / step > 5) step *= 2;
+      if (yMax / step < 2) step /= 2;
+      step = Math.max(1, Math.round(step));
+      yMax = Math.ceil(yMax * 1.05 / step) * step;
+      var x = function(ms) { return L + (Math.min(Math.max(ms, s.startMs), s.endMs) - s.startMs) / span * (W - L - R); };
+      var y = function(v) { return T + (1 - v / yMax) * (H - T - B); };
+      var base = y(0);
+      var svg = '<svg class="lh-chart-svg" id="lh-svg" viewBox="0 0 ' + W + ' ' + H + '">';
+
+      for (var v = 0; v <= yMax; v += step) {
+        svg += '<line class="lh-grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v).toFixed(1) + '" y2="' + y(v).toFixed(1) + '"/>';
+        svg += '<text class="lh-axis" x="' + (L - 6) + '" y="' + (y(v) + 4).toFixed(1) + '" text-anchor="end">' + v + '</text>';
+      }
+      var withDate = span > 86400000;
+      var ticks = 8;
+      for (var i = 0; i <= ticks; i++) {
+        var tm = s.startMs + span * i / ticks;
+        var tx = x(tm).toFixed(1);
+        svg += '<line class="lh-grid" x1="' + tx + '" x2="' + tx + '" y1="' + T + '" y2="' + base.toFixed(1) + '" stroke-opacity="0.5"/>';
+        svg += '<text class="lh-axis" x="' + tx + '" y="' + (H - 10) + '" text-anchor="' + (i === 0 ? 'start' : i === ticks ? 'end' : 'middle') + '">' + lhFmtTime(tm, withDate) + '</text>';
+      }
+
+      if (s.t.length) {
+        var totalLine = lhStepPath(s.t, s.total, x, y);
+        var x0 = x(s.t[0]).toFixed(1), xN = x(s.t[s.t.length - 1]).toFixed(1);
+        svg += '<path d="' + totalLine + 'V' + base.toFixed(1) + 'H' + x0 + 'Z" fill="' + LH_COLORS.totalFill + '"/>';
+        if (s.via) {
+          var viaLine = lhStepPath(s.t, s.via, x, y);
+          svg += '<path d="' + viaLine + 'V' + base.toFixed(1) + 'H' + x0 + 'Z" fill="' + LH_COLORS.viaFill + '"/>';
+          svg += '<path d="' + viaLine + '" fill="none" stroke="' + LH_COLORS.via + '" stroke-width="2"/>';
+        }
+        svg += '<path d="' + totalLine + '" fill="none" stroke="' + LH_COLORS.total + '" stroke-width="2"/>';
+        if (xN === x0) svg += '<circle cx="' + x0 + '" cy="' + y(s.total[0]).toFixed(1) + '" r="3" fill="' + LH_COLORS.total + '"/>';
+      }
+
+      s.markers.forEach(function(m) {
+        if (m.source === 'derived' && !lhState.showDerived) return;
+        var ms = new Date(m.t).getTime();
+        if (ms < s.startMs || ms > s.endMs) return;
+        var st = lhMarkerStyle(m);
+        var mx = x(ms).toFixed(1);
+        var tip = new Date(ms).toISOString().slice(0, 19).replace('T', ' ') + ' UTC: ' + m.label;
+        svg += '<g><line x1="' + mx + '" x2="' + mx + '" y1="' + T + '" y2="' + base.toFixed(1) + '" stroke="' + st.color + '" stroke-width="' + st.width + '"' +
+          (st.dash ? ' stroke-dasharray="' + st.dash + '"' : '') + ' stroke-opacity="' + st.opacity + '"/>' +
+          '<line class="lh-marker-hit" x1="' + mx + '" x2="' + mx + '" y1="' + T + '" y2="' + base.toFixed(1) + '"><title>' + escHtml(tip) + '</title></line></g>';
+      });
+
+      svg += '<line id="lh-cross" x1="0" x2="0" y1="' + T + '" y2="' + base.toFixed(1) + '" stroke="var(--muted)" stroke-width="1" visibility="hidden"/>';
+      svg += '<rect x="' + L + '" y="' + T + '" width="' + (W - L - R) + '" height="' + (base - T).toFixed(1) + '" fill="transparent" onmousemove="lhHover(event)" onmouseleave="lhHoverEnd()"/>';
+      svg += '</svg>';
+      lhState.chart = { s: s, W: W, L: L, R: R, x: x };
+      return svg;
+    }
+
+    function lhHover(evt) {
+      var c = lhState.chart;
+      var svgEl = document.getElementById('lh-svg');
+      var out = document.getElementById('lh-readout');
+      if (!c || !svgEl || !out || !c.s.t.length) return;
+      var rect = svgEl.getBoundingClientRect();
+      var vx = (evt.clientX - rect.left) / rect.width * c.W;
+      var ms = c.s.startMs + (vx - c.L) / (c.W - c.L - c.R) * (c.s.endMs - c.s.startMs);
+      var idx = 0;
+      for (var i = 0; i < c.s.t.length; i++) { if (c.s.t[i] <= ms) idx = i; else break; }
+      var cross = document.getElementById('lh-cross');
+      cross.setAttribute('x1', vx.toFixed(1));
+      cross.setAttribute('x2', vx.toFixed(1));
+      cross.setAttribute('visibility', 'visible');
+      var txt = new Date(ms).toISOString().slice(0, 19).replace('T', ' ') + ' UTC &middot; ' + c.s.total[idx] + ' ' + c.s.unit;
+      if (c.s.via) txt += ' &middot; ' + c.s.via[idx] + ' via AS' + lhState.via;
+      out.innerHTML = txt;
+      out.style.display = 'block';
+    }
+
+    function lhHoverEnd() {
+      var cross = document.getElementById('lh-cross');
+      var out = document.getElementById('lh-readout');
+      if (cross) cross.setAttribute('visibility', 'hidden');
+      if (out) out.style.display = 'none';
+    }
+
+    function lhTransitLabel(t) {
+      var name = t.name ? ' ' + (t.name.length > 28 ? escHtml(t.name.substring(0, 27)) + '&hellip;' : escHtml(t.name)) : '';
+      return 'AS' + t.asn + name;
+    }
+
+    function lhSummary(s) {
+      var parts = [];
+      var hms = function(t) { return new Date(t).toISOString().slice(11, 19); };
+      var events = s.markers.filter(function(m) { return m.source !== 'derived'; });
+      events.forEach(function(m) {
+        var word = m.kind === 'withdraw' ? 'withdrawal' : m.kind === 'advertise' ? 're-announcement' : m.label.toLowerCase();
+        parts.push(hms(m.t) + ' ' + escHtml(word) + (m.source === 'bulk' ? ' (bulk)' : ''));
+      });
+      var html = parts.length ? '<div>' + parts.join(' &middot; ') + '</div>' : '';
+      var facts = [];
+      if (s.via && s.t.length) {
+        var pi = 0;
+        for (var i = 0; i < s.via.length; i++) if (s.via[i] > s.via[pi]) pi = i;
+        if (s.via[pi] > 0) {
+          facts.push('At ' + new Date(s.t[pi]).toISOString().slice(11, 16) + ' UTC, ' + s.via[pi] + ' of ' + s.total[pi] + ' visible ' + s.unit +
+            ' went via AS' + lhState.via + '.');
+        }
+      }
+      var zero = s.markers.filter(function(m) { return m.kind === 'zero'; });
+      if (zero.length) facts.push('The last RIS peer withdrew ' + escHtml(lhState.prefix) + ' at ' + hms(zero[zero.length - 1].t) + '.');
+      if (facts.length) html += '<div>' + facts.join(' ') + '</div>';
+      if (lhState.source === 'replay') {
+        html += '<div>' + s.peersTotal + ' RIS peer sessions &middot; ' + s.eventCount + ' BGP updates in window. ' +
+          'Dotted grey lines are bursts inferred from the updates themselves (approximate).</div>';
+      } else {
+        html += '<div>' + (s.samples || []).length + ' stored samples (written on change plus hourly). Resolution depends on the poller cadence; ' +
+          'Radar and RIS peer sets differ, so counts are not comparable across sources.</div>';
+      }
+      return html;
+    }
+
+    function lhRender() {
+      var el = document.getElementById('lg-history');
+      if (!el) return;
+      var html = '<div class="lg-filter-bar lh-filter-bar">';
+      html += '<div class="lg-path-toggle">' +
+        '<button class="' + (lhState.source === 'replay' ? 'active' : '') + '" onclick="lhSetSource(\\'replay\\')">RIS replay (BGPlay)</button>' +
+        '<button class="' + (lhState.source === 'samples' ? 'active' : '') + '" onclick="lhSetSource(\\'samples\\')">Radar samples (stored)</button></div>';
+      html += '<div class="lg-path-toggle">';
+      Object.keys(LH_PRESETS).forEach(function(p) {
+        html += '<button class="' + (lhState.preset === p ? 'active' : '') + '" onclick="lhSetPreset(\\'' + p + '\\')">' + p + '</button>';
+      });
+      html += '</div>';
+      html += '<label>From <input type="datetime-local" id="lh-start" value="' + escAttr(lhState.start) + '"></label>';
+      html += '<label>To <input type="datetime-local" id="lh-end" value="' + escAttr(lhState.end) + '"></label>';
+      html += '<button onclick="lhApplyCustom()" class="lg-zoom-btn" style="width:auto;padding:0 10px;font-size:12px;height:26px">Apply (UTC)</button>';
+      html += '</div>';
+
+      if (lhState.loading) {
+        html += '<div class="flex items-center justify-center py-12"><div class="spinner"></div><span class="ml-2 text-xs text-cf-gray">' +
+          (lhState.source === 'replay' ? 'Replaying RIS updates from RIPEstat BGPlay (long windows can take a while)...' : 'Loading stored Radar samples...') +
+          '</span></div>';
+        el.innerHTML = html;
+        return;
+      }
+      if (lhState.error) {
+        html += '<div class="text-center py-8 text-red-400 text-xs">' + escHtml(lhState.error) +
+          ' <button onclick="lhLoad()" class="text-cf-orange underline">Retry</button></div>';
+        el.innerHTML = html;
+        return;
+      }
+      var s = lhSeries();
+      if (!s) { el.innerHTML = html; return; }
+
+      var filterHtml = '<div class="lg-filter-bar" style="padding-top:0">';
+      if (s.transits.length) {
+        filterHtml += '<label>Via ASN <select onchange="lhSetVia(this.value)"><option value="">(none)</option>';
+        s.transits.forEach(function(t) {
+          filterHtml += '<option value="' + t.asn + '"' + (t.asn === lhState.via ? ' selected' : '') + '>' + lhTransitLabel(t) + ' (peak ' + t.peak + ')</option>';
+        });
+        filterHtml += '</select></label>';
+      }
+      if (lhState.source === 'replay') {
+        filterHtml += '<label><input type="checkbox" ' + (lhState.showDerived ? 'checked' : '') + ' onchange="lhToggleDerived(this.checked)"> Inferred bursts</label>';
+        filterHtml += '<a class="text-cf-orange" style="font-size:12px;margin-left:auto" target="_blank" rel="noopener" href="https://stat.ripe.net/widget/bgplay#w.resource=' +
+          encodeURIComponent(lhState.prefix) + '&w.starttime=' + Math.floor(s.startMs / 1000) + '&w.endtime=' + Math.floor(s.endMs / 1000) + '">Open in RIPEstat BGPlay &#x2197;</a>';
+      }
+      filterHtml += '</div>';
+      html += filterHtml;
+
+      var viaT = null;
+      s.transits.forEach(function(t) { if (t.asn === lhState.via) viaT = t; });
+      html += '<div class="lh-legend">' +
+        '<span class="lh-legend-item"><span class="lh-swatch" style="border-color:' + LH_COLORS.total + '"></span>' + s.totalLabel + '</span>' +
+        (s.via ? '<span class="lh-legend-item"><span class="lh-swatch" style="border-color:' + LH_COLORS.via + '"></span>Via ' + (viaT ? lhTransitLabel(viaT) : 'AS' + lhState.via) + '</span>' : '') +
+        '<span class="lh-legend-item"><span class="lh-swatch lh-swatch-dash" style="border-color:' + LH_COLORS.withdraw + '"></span>Withdrawal</span>' +
+        '<span class="lh-legend-item"><span class="lh-swatch" style="border-color:' + LH_COLORS.advertise + '"></span>Announcement</span>' +
+        '<span class="lh-legend-item"><span class="lh-swatch lh-swatch-dash" style="border-color:' + LH_COLORS.alert + '"></span>Origin change / alert</span>' +
+        '</div>';
+
+      if (!s.t.length) {
+        html += '<div class="text-center py-8 text-cf-gray text-xs">' +
+          (lhState.source === 'replay' ? 'No RIS data for ' + escHtml(lhState.prefix) + ' in this window.' :
+            'No stored Radar samples for ' + escHtml(lhState.prefix) + ' in this window. Samples are recorded by the poller for prefixes in this account.') +
+          '</div>';
+        el.innerHTML = html;
+        return;
+      }
+
+      html += '<div class="lh-chart-wrap">' + lhRenderChart(s) + '<div id="lh-readout" class="lh-readout" style="display:none"></div></div>';
+      html += '<div class="lh-summary">' + lhSummary(s) + '</div>';
+      el.innerHTML = html;
     }
 
     // ─── Helpers ──────────────────────────────────────────────────
@@ -9335,6 +9709,9 @@ export function renderDashboard(userEmail: string): string {
         'external_advertise': { label: 'Ext. Advertisement', css: 'al-badge-green' },
         'external_withdraw': { label: 'Ext. Withdrawal', css: 'al-badge-red' },
         'external_origin_change': { label: 'Origin Change', css: 'al-badge-yellow' },
+        'propagation_low_visibility': { label: 'Low Visibility', css: 'al-badge-yellow' },
+        'propagation_unexpected_transit': { label: 'Unexpected Transit', css: 'al-badge-yellow' },
+        'propagation_stale_routes': { label: 'Stale Routes', css: 'al-badge-red' },
         'webhook_advertise': { label: 'Webhook Advert.', css: 'al-badge-green' },
         'webhook_withdraw': { label: 'Webhook Withdrawal', css: 'al-badge-red' },
         'webhook_event': { label: 'Webhook Event', css: 'al-badge-gray' },
@@ -9357,6 +9734,7 @@ export function renderDashboard(userEmail: string): string {
         'bulk_advertise': 'Prefixes', 'bulk_withdraw': 'Prefixes',
         'prefix_cap_reached': 'Prefixes', 'prefix_cap_threshold': 'Prefixes',
         'external_advertise': 'Prefixes', 'external_withdraw': 'Prefixes', 'external_origin_change': 'Prefixes',
+        'propagation_low_visibility': 'Prefixes', 'propagation_unexpected_transit': 'Prefixes', 'propagation_stale_routes': 'Prefixes',
         'webhook_advertise': 'Prefixes', 'webhook_withdraw': 'Prefixes',
         'create_bgp_prefix': 'Prefixes', 'delete_bgp_prefix': 'Prefixes',
         'create_binding': 'SVC Bindings', 'delete_binding': 'SVC Bindings',

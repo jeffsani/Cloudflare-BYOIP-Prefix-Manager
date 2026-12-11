@@ -14,6 +14,7 @@ import {
 import { CfBgpPrefixSchema, CreateBgpPrefixRequestSchema, ToggleBgpRequestSchema } from '../schemas/prefixes';
 import { ErrorResponseSchema, OkResponseSchema, AccountIdQuerySchema } from '../schemas/common';
 import { checkByoipEntitlement } from './prefixes';
+import { recordAdvertiseIntent } from '../bgp-history';
 
 type AppContext = Context<{ Bindings: Env; Variables: { userEmail: string } }>;
 

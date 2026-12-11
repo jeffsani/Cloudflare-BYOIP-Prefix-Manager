@@ -113,7 +113,7 @@ export async function sendPagerDuty(
     payload: {
       summary: `${payload.event_label}: ${payload.title}`,
       source: `prefix-mgr/${payload.account_id}`,
-      severity: payload.event_type.startsWith('external_') ? 'warning' : 'info',
+      severity: /^(external|propagation)_/.test(payload.event_type) ? 'warning' : 'info',
       custom_details: details,
     },
   });

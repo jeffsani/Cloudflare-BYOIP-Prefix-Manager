@@ -22,6 +22,7 @@ import {
 } from './endpoints/address-maps';
 import { ListRirCredentials, RevealRirCredential, SaveRirCredentials, PatchRirCredentials, DeleteRirCredentials, ValidateRirCredentialsEndpoint, EnsureRoute, EnsureAutnum, DetectRir } from './endpoints/rir';
 import { LookingGlass, RdapLookup, RpkiLookup, RipestatVisibility, GetActivity, ClearActivity } from './endpoints/lookups';
+import { BgpHistoryReplay, BgpHistorySamples } from './endpoints/bgp-history';
 import {
   listChannels, createChannel, updateChannel, deleteChannel, testChannel, revealChannelSecret,
   getSubscriptions, updateSubscription, listLog, retryLog,
@@ -208,6 +209,8 @@ openapi.post('/api/looking-glass', LookingGlass);
 openapi.get('/api/rdap', RdapLookup);
 openapi.get('/api/rpki', RpkiLookup);
 openapi.get('/api/ripestat-visibility', RipestatVisibility);
+openapi.get('/api/bgp-history/replay', BgpHistoryReplay);
+openapi.get('/api/bgp-history/samples', BgpHistorySamples);
 
 // Activity
 openapi.get('/api/activity', GetActivity);

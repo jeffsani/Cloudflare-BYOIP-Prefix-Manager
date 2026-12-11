@@ -288,7 +288,7 @@ export class GetActivity extends OpenAPIRoute {
         const action = r.action as string;
         const accountId = r.account_id == null ? null : String(r.account_id);
         const source = action.startsWith('webhook_') ? 'webhook' as const
-          : action.startsWith('external_') ? 'radar' as const
+          : action.startsWith('external_') || action.startsWith('propagation_') ? 'radar' as const
           : 'local' as const;
         return {
           source,

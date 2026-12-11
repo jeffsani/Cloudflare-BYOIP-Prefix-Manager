@@ -84,6 +84,75 @@ export const RipestatVisibilityRrcSchema = z.object({
   location: z.string(),
 });
 
+export const BgpHistoryQuerySchema = z.object({
+  prefix: z.string().min(1).describe('IP prefix (exact match), e.g. 192.0.2.0/24'),
+  start: z.string().optional().describe('Window start (ISO 8601, UTC). Defaults to end minus 24h.'),
+  end: z.string().optional().describe('Window end (ISO 8601, UTC). Defaults to now.'),
+  account_id: z.string().optional().describe('Cloudflare account ID (for annotations / stored samples)'),
+});
+
+export const BgpReplayQuerySchema = BgpHistoryQuerySchema.extend({
+  via_asn: z.coerce.number().int().positive().optional().describe('Always include this transit ASN in the via series'),
+});
+
+export const HistoryMarkerSchema = z.object({
+  t: z.string(),
+  kind: z.enum(['withdraw', 'advertise', 'origin_change', 'alert', 'drop', 'rise', 'zero', 'first_announce']),
+  source: z.enum(['tool', 'bulk', 'radar', 'webhook', 'alert', 'derived']),
+  label: z.string(),
+});
+
+export const TransitStatSchema = z.object({
+  asn: z.number(),
+  name: z.string(),
+  start: z.number(),
+  peak: z.number(),
+  end: z.number(),
+  peak_change: z.number(),
+});
+
+export const BgpReplayResultSchema = z.object({
+  prefix: z.string(),
+  start: z.string(),
+  end: z.string(),
+  bucket_seconds: z.number(),
+  peers_total: z.number(),
+  event_count: z.number(),
+  timestamps: z.array(z.string()),
+  visible: z.array(z.number()),
+  visible_min: z.array(z.number()),
+  visible_max: z.array(z.number()),
+  via: z.record(z.string(), z.array(z.number())),
+  top_transits: z.array(TransitStatSchema),
+  default_via: z.number().nullable(),
+  origins: z.array(z.object({ asn: z.number(), name: z.string() })),
+  derived_markers: z.array(HistoryMarkerSchema),
+  markers: z.array(HistoryMarkerSchema),
+});
+
+export const HistorySampleSchema = z.object({
+  t: z.string(),
+  announced: z.boolean(),
+  origin_asn: z.number().nullable(),
+  visibility: z.number(),
+  visible_peers: z.number(),
+  total_peers: z.number(),
+  route_count: z.number(),
+  collectors_seeing: z.number(),
+  transit_counts: z.record(z.string(), z.number()),
+  dominant_transit_asn: z.number().nullable(),
+  dominant_share: z.number(),
+  kind: z.string(),
+});
+
+export const BgpSamplesResultSchema = z.object({
+  prefix: z.string(),
+  start: z.string(),
+  end: z.string(),
+  samples: z.array(HistorySampleSchema),
+  markers: z.array(HistoryMarkerSchema),
+});
+
 export const RipestatVisibilityResultSchema = z.object({
   rrcs: z.array(RipestatVisibilityRrcSchema),
   total_seeing: z.number(),

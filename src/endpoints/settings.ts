@@ -256,6 +256,12 @@ export class DeleteAccount extends OpenAPIRoute {
         c.env.DB.prepare('DELETE FROM webhook_events WHERE account_id = ?').bind(accountId),
         c.env.DB.prepare('DELETE FROM audit_log_events WHERE account_id = ?').bind(accountId),
       ]);
+      // Kept out of the batch so an unmigrated DB (no such table) can't abort it.
+      try {
+        await c.env.DB.prepare('DELETE FROM prefix_bgp_history WHERE account_id = ?').bind(accountId).run();
+      } catch (e) {
+        if (!/no such table/i.test(e instanceof Error ? e.message : String(e))) throw e;
+      }
     }
 
     // Auto-activate next if deleted was default
